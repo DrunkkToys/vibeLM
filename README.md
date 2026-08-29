@@ -95,6 +95,10 @@ In LM Studio plugin settings (`tools.*`):
 |---------|------|---------|-------------|
 | `tools.maxOrchestratorTurns` | number | `50` | Hard cap on how many tool turns the agent can use before it must stop and respond (0–100). `0` disables the cap. |
 | `tools.contextLength` | number | `0` | Token budget used to decide when the session is running out of room. As it fills, the agent is told to call `compact_context` to summarize and shed history before the model hard-fails. Clamped to the loaded model's actual context length, so setting it higher than the model supports has no effect. `0` = use the model's own context length. |
+| `tools.reservedOutputTokens` | number | `1024` | Tokens held back from the context budget for the model's own answer (0–32768). The budget is window − this − the tool definitions − a small safety margin, so raising it compacts earlier and leaves more room to reply. |
+| `tools.toolSchemaBudget` | number | `0` | Cap on how many tokens the enabled tools' definitions may occupy (0–32768). Tool schemas are sent on every turn and are usually the largest fixed cost in a small window; over the cap, vibeLM withholds the least relevant tools for that turn — never a core tool and never one the model just used — and says so in the log. `0` = no cap. |
+| `tools.compactionThreshold` | number | `75` | How full the usable prompt budget gets (in %) before the agent is told to compact (20–95). |
+| `tools.compactionFloor` | number | `55` | The target compaction aims for, in % of the usable budget (10–90). Kept at least 5 points below `compactionThreshold` — that gap is the hysteresis that stops compaction re-triggering on the very next turn. |
 | `tools.reasoningEffort` | select | `off` | Calibrates model thinking: `off`/`low`/`medium`/`high`, each level a distinct directive. gpt-oss uses native Harmony tiers, Qwen uses the `/no_think`·`/think` switch, others get an equivalent natural-language directive. |
 | `tools.maxThinkingSteps` | number | `8` | Max prediction rounds per unattended `vibe_bridge` tick, so a model stuck reasoning without calling a tool can't run unbounded (1–50). |
 | `tools.vibe_bridge` | boolean | `false` | Enable the tool and auto-start it with the settings below |
@@ -149,13 +153,54 @@ Things worth knowing before you rely on it:
 - LM Studio's plugin settings UI groups the agent controls under a `tools` section.
 - `maxOrchestratorTurns` defaults to `50`, accepts values from `0` to `100`, and `0` disables the hard turn cap. It's enforced on every tool call via the tools provider, so a model that never calls another tool after a failure can no longer ramble unbounded once it runs out of turns. (An earlier attempt to cap the interactive chat's prediction loop directly — `Enforce Main Chat Bounds` — was removed in 0.2.12 because owning the render loop leaked reasoning into the chat; `vibe_bridge` ticks still cap prediction rounds separately via `tools.maxThinkingSteps`.)
 - Context overflow is deferred to LM Studio's **native rolling window**: once the prompt is already over budget, vibeLM leaves the user turn alone instead of replacing it with its own handoff, so the host's own rollover logic runs. Before that wall, a context-pressure directive tells the model to call `compact_context` while there is still room.
-- vibeLM sizes its prompt budget from the model's **loaded context length** — the value you actually configure when loading the model in LM Studio (read from `loaded_context_length` in the REST API), not the model's larger max ceiling. This is what makes auto-compaction fire in time: e.g. a model loaded at 40K hard-stops around 12K (30% budget) and triggers the rolling-window handoff around 20K (50%), instead of never triggering because it assumed a 256K window.
+- vibeLM sizes its prompt budget from the model's **loaded context length** — the value you actually configure when loading the model in LM Studio (read from `loaded_context_length` in the REST API), not the model's larger max ceiling. This is what makes auto-compaction fire in time, instead of never firing because the plugin assumed a 256K window.
+- **Every threshold derives from one ladder**, applied in this order:
+
+  ```
+  window                            the loaded context length, clamped by tools.contextLength
+  − tools.reservedOutputTokens      room for the answer the model still has to write
+  − tool definition tokens          measured from the schemas actually sent this turn
+  − 256                             safety margin
+  = usable prompt budget
+  × 0.85                            = hard limit
+  × tools.compactionThreshold       = compact at
+  × tools.compactionFloor           = compact down to (hysteresis)
+  ```
+
+  The prompt is counted through the model's own tokenizer where one is reachable (`applyPromptTemplate` + `countTokens`), and by a chars/4 estimate otherwise. The estimate is then corrected per model architecture against `promptTokensCount` — the token count the engine reports after a real prediction, and the only ground truth that includes the chat template's own scaffolding. `get_config` reports every rung of the ladder, plus whether the current number was measured or estimated.
 - `tools.contextLength` is an optional hard cap on top of that. Default `0` uses the loaded window as-is. A value larger than what the model is actually loaded with is clamped down to the real window, so it can only ever tighten the budget; set it lower if your machine can't sustain even the configured length (e.g. a large vision model whose KV cache exhausts unified memory — note KV-cache quantization is not available for VLMs); vibeLM will then compact against this lower ceiling.
 - `Reasoning Effort` calibrates how much the model "thinks" before answering: `off` suppresses extended reasoning (leanest sessions, avoids reasoning-loop hangs), `low`/`medium`/`high` each produce a distinct, increasingly explicit directive to reason more thoroughly. Qwen models honor the `/no_think`/`/think` soft switch (with a graduated qualifier for the three "on" tiers, since the chat template itself only has a binary toggle); other architectures receive an equivalent graduated natural-language directive. The directive is applied to both interactive turns and unattended `vibe_bridge` ticks.
   - Live-tested against real loaded models: this works reliably for Qwen (`reasoning_tokens: 1` under `/no_think`), but some newer architectures — Gemma-4-thinking, the Phi-4-reasoning family, Nemotron-H — keep reasoning through a separate `reasoning_content` channel regardless of the directive, NVIDIA's own `"detailed thinking off"` convention, or even LM Studio's native `reasoning` REST setting (which outright rejects `"off"` for phi-4-mini-reasoning: `"Supported settings: 'on'"`). For these, `off` won't reduce latency — but `vibe_bridge` still gives them a generous `maxTokens` floor (6000) so a long reasoning phase can't crowd out the tick's actual answer.
 - The `tools` section also exposes on/off toggles for the individual tools, so you can disable capabilities you do not want the orchestrator to use.
 - `amend` is gated so the orchestrator does not stop too early.
 - The plugin tries to stay under the model's prompt budget and auto-compacts when sessions get large.
+
+### Context governor (experimental, off by default)
+
+A prompt preprocessor can only advise: `pullHistory()` returns a *copy*, so nothing vibeLM does there removes a token from what LM Studio actually sends. Deciding what the model sees requires owning the generation loop.
+
+vibeLM can do that, behind an explicit gate. Add to `~/.lmstudio/extensions/data/drunkktoys/vibe-lm/config.json`:
+
+```json
+{ "contextGovernor": true }
+```
+
+and restart the plugin. When it is on, vibeLM registers a prediction loop handler *instead of* the tools provider, and rebuilds the prompt whenever it crosses the compaction trigger:
+
+```
+[ system prompts ] [ pinned head: goal, plan, established facts ] [ session digest ] [ condensed middle ] [ verbatim recent tail ]
+```
+
+The tail is sized against the compaction floor, the middle is condensed in chunks (cached by content hash, always re-derived from the originals so nothing degrades generation over generation), the pinned head is the same context spine the preprocessor rebuilds after a history roll, and the session digest is `compact_context`'s own state builder run read-only over vibeLM's turn journal — so the tool work being condensed away is still stated plainly.
+
+Limitations worth knowing before switching it on:
+
+- **Only one plugin can own the prediction loop.** If you also run `context-compactor` or `context-compressor`, they and the governor cannot both be active.
+- **Tools come from vibeLM's own array.** Other plugins' and MCP tools reach the model through the host's tool assembly, which the governor replaces; preserving them needs the deprecated `startToolUseSession()` API. Treat that as a documented limitation of governor mode.
+- **The tool definitions alone are ~5,000 tokens per turn.** Measured, not estimated: a 59-token history rendered as a 5,068-token prompt. Nothing the governor does to the *history* can buy that back, so on a 4k window the prompt is over budget before the conversation has said anything, and 8k is the realistic floor for running vibeLM at all. `tools.toolSchemaBudget` is the lever.
+- **The user's request and the newest exchange are never condensed.** Everything else can be, the current turn's own tool work included — a long agentic turn is condensed from the inside, keeping the request and the most recent exchanges verbatim. What that leaves is the floor below which a turn cannot shrink.
+
+It is off by default for a reason. Owning the loop also means owning rendering and reasoning-channel routing, which is what leaked raw `<think>` tags into the chat bubble in 0.2.9–0.2.11. The handler routes every fragment strictly by `reasoningType` and falls back to an ungoverned pass if anything throws mid-turn, but the safe configuration is still the default one. The `contextGovernor` key deliberately lives in vibeLM's own config file rather than the plugin settings UI: the registration decision is made before any per-request controller exists, which is the only place plugin settings can be read from.
 
 ## Install
 

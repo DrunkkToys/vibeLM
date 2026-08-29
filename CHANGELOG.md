@@ -5,6 +5,80 @@ All notable changes to vibeLM will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **The context budget is now measured, not guessed.** The prompt is counted through the model's own
+  tokenizer where one is reachable (`applyPromptTemplate` + `countTokens`), with the chars/4 estimate
+  kept as the documented fallback for generator token sources. The estimate is corrected per model
+  architecture against `promptTokensCount` — the count the engine reports after a real prediction, and
+  the only ground truth that includes the chat template's own scaffolding. The learned correction is
+  persisted alongside the session state and survives the wholesale state rewrite that happens each turn.
+- **Tool definitions are counted and, optionally, capped.** vibeLM ships 37 tools whose schemas are
+  injected on every single turn; nothing in the old budget saw a token of it. `tools.toolSchemaBudget`
+  caps what they may occupy — over the cap, the least relevant tools are withheld for that turn (never
+  a core tool, never one the model just used) and the log says which.
+- **Three new budget settings:** `tools.reservedOutputTokens` (room held back for the answer),
+  `tools.compactionThreshold` (compact at, % of budget) and `tools.compactionFloor` (compact down to).
+  The gap between the last two is hysteresis, so compaction no longer re-triggers on the very next turn.
+- **Context governor, off by default** (`"contextGovernor": true` in vibeLM's `config.json`). When on,
+  vibeLM registers a prediction loop handler *instead of* the tools provider and rebuilds the prompt as
+  `[system, pinned head, condensed middle, verbatim tail]` once it crosses the compaction trigger, with
+  chunk summaries cached by content hash and always re-derived from the originals. Fragments are routed
+  strictly by `reasoningType`, and any failure — at registration or mid-turn — falls back rather than
+  breaking the chat. This is the hook behind the 0.2.9–0.2.11 rendering regression, which is why it is
+  gated, why the gate is a boolean in a file rather than a UI toggle, and why the default is unchanged.
+
+### Fixed
+- **The budget ladder is internally consistent.** `0.30` (hard prompt budget), `0.50` (near-limit and
+  auto-compaction) and `0.75` (pressure warning) were three unrelated fractions of three different
+  bases — which is how the "near limit" line ended up *above* the hard limit, an early warning that
+  could only fire after the thing it warned about. Every threshold now derives from one ladder:
+  `window − reserved output − tool definitions − safety margin`, then `× 0.85`, then the two
+  compaction percentages. The safety margin is actually subtracted now instead of only being reported.
+- **Prompt measurements are scoped to their session**, so a large measurement from one conversation can
+  no longer trigger auto-compaction in an unrelated one.
+- **The governor's rebuilt prompt actually reaches the engine.** Every chat handed to the SDK now
+  crosses as plain chat data rather than as a `Chat` instance. `applyPromptTemplate(chat)` and
+  `act(chat)` both start with `Chat.from()`, whose fast path is an `instanceof` check — and a chat
+  built by a different copy of `@lmstudio/sdk` than the model handle came from fails it, gets reparsed
+  as a chat *initializer*, and arrives at the template with no messages at all. The engine then raised
+  `Error rendering prompt with jinja template: "No user query found in messages."`, which the governor
+  caught and answered by falling back to the ungoverned loop — so on every governed turn the whole
+  history was sent anyway and the compaction it had just computed was thrown away.
+- **The rebuilt view always opens on a user turn.** Everything above the verbatim tail is a `system`
+  message — system prompts, pinned head, digest, condensed middle — so whatever the tail opens on is
+  the first non-system message the chat template sees, and templates anchor the transcript on the
+  user's query. Verified against qwen3.5 through `.act`: a tail opening on an assistant turn raises
+  `No user query found in messages.` even when a user message follows it. The tail now opens on the
+  last thing the user actually asked for, which also keeps the request the tail's tool work belongs to.
+- **An oversized turn is condensed from the inside.** The tail opens on the user's request so the tool
+  work in it has an owner — but on a long agentic turn that tool work *is* the overrun, and it cannot
+  be condensed as "earlier history" because it belongs to the message being answered. Live, an
+  8192-token budget measured a 9981-token history and still sent 8899 tokens. The current turn now gets
+  the same treatment as the rest: the request and the newest exchanges stay verbatim, what is between
+  them is condensed and reported as work already done, and the gap never resumes on a tool result whose
+  request was just condensed away.
+- **The pinned head is sized against the compaction floor, not the window.** `headBudgetChars` takes
+  20% of the context window — on an 8k window that is 1638 tokens against a 1355-token floor, so the
+  head alone could spend the entire budget, leave the plan no room for a tail, and land the rebuild
+  *above* the trigger it was supposed to clear. The next turn then compacted again immediately and the
+  hysteresis band was gone.
+- **The planner can see tool results.** Message size was measured with `getText()`, which returns only
+  the `text` parts — so a `tool` message, whose entire payload is a `toolCallResult`, measured as the
+  empty string. Tool results are usually the largest thing in an agentic history, so the planner kept
+  4k-token file reads in the "verbatim tail", dropped real conversation instead, and reported views a
+  fraction of their true size (one view estimated at ~211 tokens measured 1923). Tool-call arguments
+  count now too.
+- **`get_config`'s prompt budget reports the real numbers** — window, configured cap, reserved output,
+  tool-definition tokens, tools withheld this turn, every rung of the ladder, the current prompt size,
+  and whether that size was measured or estimated.
+
+### Changed
+- Unattended `vibe_bridge` ticks now set `contextOverflowPolicy: "truncateMiddle"` explicitly, instead
+  of running under whatever the user's prediction config happens to say — on `stopAtLimit` that ended an
+  otherwise healthy tick with a context-length error.
+
 ## [0.2.18] - 2026-08-07
 
 ### Fixed

@@ -20,7 +20,7 @@ Write the `subtitle` to explain the trade-off and *why* the user would change it
 
 ## 2. Add a resolver — `src/toolsProvider.ts`
 
-Add a `resolve<Name>(ctl)` next to the other resolvers (`resolveMaxOrchestratorTurns`, `resolveReasoningEffort`, `resolveCompactionTriggerRatio`, `resolveMaxThinkingSteps`). Read via the shared helper and validate/clamp, falling back to a `DEFAULT_*` constant:
+Add a `resolve<Name>(ctl)` next to the other resolvers (`resolveMaxOrchestratorTurns`, `resolveReasoningEffort`, `resolveCompactionThreshold`, `resolveMaxThinkingSteps`). Read via the shared helper and validate/clamp, falling back to a `DEFAULT_*` constant:
 
 ```ts
 function resolveThing(ctl?: any): number {

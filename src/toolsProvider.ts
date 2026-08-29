@@ -12,25 +12,68 @@ import { DEFAULT_ENABLED_TOOL_NAMES, TOOL_TOGGLES } from "./toolSettings";
 import { getDebugProvider } from "./debugProvider";
 import { extractContent } from "./webFetch";
 import { webSearch } from "./webSearch";
+import { CONFIG_PATH, JSONL_CACHE_PATH, RUNTIME_STATE_PATH, readConfigSync, writeConfigSync } from "./dataPaths";
+import {
+  COMPACT_CONTEXT_SAFETY_MARGIN,
+  DEFAULT_COMPACTION_FLOOR,
+  DEFAULT_COMPACTION_THRESHOLD,
+  DEFAULT_RESERVED_OUTPUT_TOKENS,
+  DEFAULT_TOOL_SCHEMA_BUDGET,
+  MANAGED_CONTEXT_MARKER,
+  applyCalibration,
+  buildPromptBudgetReport,
+  calibrateAgainstMeasuredPrompt,
+  calibrationRatioFor,
+  compactionBand,
+  countPromptTokens,
+  estimateCharsFromTokens,
+  estimateTokens,
+  getContextWindow,
+  getLastPromptMeasurement,
+  getLoadedModelArch,
+  hardPromptBudgetLimit,
+  headBudgetChars,
+  makeModelCacheKey,
+  measureToolSchemaTokens,
+  measureToolSchemaTokensByName,
+  normalizeHistoryText,
+  recordPromptMeasurement,
+  resolveEffectiveContextWindow,
+  stripManagedContextBlocks,
+  usablePromptTokens,
+  type BudgetDeductions,
+} from "./contextBudget";
+
+// The budget core lives in ./contextBudget so the Stage 2 governor can share it without importing
+// this module (which imports it back). Re-exported here so every existing import site and test seam
+// keeps reaching it at the address it always has.
+export {
+  __resetCalibrationCacheForTests,
+  __resetLoadedModelInfoCacheForTests,
+  __resetPromptMeasurementForTests,
+  __resetToolSchemaTokenCacheForTests,
+  __resetTokenSourceCapabilityCacheForTests,
+  buildPromptBudgetReport,
+  calibrateAgainstMeasuredPrompt,
+  calibrationRatioFor,
+  compactionBand,
+  countPromptTokens,
+  estimateCharsFromTokens,
+  estimateTokens,
+  hardPromptBudgetLimit,
+  headBudgetChars,
+  measureToolSchemaTokens,
+  measureToolSchemaTokensByName,
+  parseLoadedModelInfo,
+  readTokenCalibration,
+  serializeToolSchemas,
+  setLoadedModelInfoOverride,
+  usablePromptTokens,
+} from "./contextBudget";
 
 const LMSTUDIO_API_PORT = process.env.LMSTUDIO_API_PORT || "1234";
 const API_BASE = `http://localhost:${LMSTUDIO_API_PORT}`;
 
-// Persistent runtime data lives under extensions/data, NOT extensions/plugins — `lms dev --install`
-// wipes the plugin install directory on every deploy, which would otherwise destroy this data.
-// VIBE_LM_DATA_DIR lets tests point this at an isolated directory instead of the real user install.
-const DATA_DIR = process.env.VIBE_LM_DATA_DIR || resolve(homedir(), ".lmstudio", "extensions", "data", "drunkktoys", "vibe-lm");
-const CONFIG_PATH = resolve(DATA_DIR, "config.json");
-const RUNTIME_STATE_PATH = resolve(DATA_DIR, "runtime-state.json");
-const JSONL_CACHE_PATH = resolve(DATA_DIR, "session-log.jsonl");
-
-const DEFAULT_CONTEXT_WINDOW = 8192;
-// Keep the prompt budget aligned with the existing 30% compaction safety margin. Prompt
-// preprocessors can replace the newest user message but cannot mutate LM Studio's stored chat
-// history, so this is an early rollover threshold rather than a claim that host history was deleted.
-const PROMPT_BUDGET_RATIO = 0.30;
-/** Warn at this fraction of the hard prompt budget, while acting is still possible. */
-const CONTEXT_PRESSURE_TRIGGER_RATIO = 0.75;
 /** Per-entry cap on the bridge handover buffer, so one long paste cannot dominate it. */
 const BRIDGE_HANDOVER_ENTRY_CHARS = 4000;
 const MAX_TOOL_RESULT_CHARS = 500;
@@ -49,16 +92,18 @@ const HIGH_VALUE_RESULT_TOOLS = new Set([
   "read_file", "search_files", "list_files", "explore_workspace", "web_search",
   "get_config", "get_plan", "list_memories", "search_memory",
 ]);
-// Fraction of the context window reserved for the pinned head (goal/plan + established facts). The
-// spine is assembled tier-by-tier to fit this budget instead of a fixed fact count.
-const HEAD_BUDGET_RATIO = 0.20;
 const COMPACT_CONTEXT_TRIGGER_TURNS = 5;
 const COMPACT_CONTEXT_TRIGGER_RATIO = 0.30;
 const COMPACT_CONTEXT_MIN_GAP_TURNS = 3;
 const COMPACT_CONTEXT_MAX_RECENT_TURNS = 80;
 const COMPACT_CONTEXT_DEFAULT_MAX_TOKENS = 500;
-const COMPACT_CONTEXT_SAFETY_MARGIN = 256;
 const DEFAULT_MAX_ORCHESTRATOR_TURNS = 50;
+// The overflow policy vibeLM sets on its OWN predictions (the vibe_bridge tick). get_config used to
+// report a `recommendedOverflowPolicy` that nothing ever applied — advice to a caller that did not
+// exist. `truncateMiddle` is the right one here because a tick's chat is [system handover, system
+// spine, user directive]: it keeps the system prompt and the first user message, which is exactly
+// the pinned head this plugin works to preserve, and cuts from the middle instead.
+const BRIDGE_CONTEXT_OVERFLOW_POLICY = "truncateMiddle" as const;
 
 const DEFAULT_REASONING_EFFORT: ReasoningEffort = "off";
 // vibe_bridge ticks are a standalone model.act() call outside the main orchestrator, so they
@@ -81,7 +126,6 @@ const CHECKPOINT_INTERVAL_MAX = 10;
 const CHECKPOINT_INTERVAL_EARLY = 4;
 const CONTINUATION_PATTERN = /(?:keep\s+(?:going|working|doing)|continue|go\s+(?:on|ahead)|proceed|carry\s+on|resume|move\s+on|what(?:'s|\sis)\s+next|next\s+step|finish\s+(?:it|the\s+task|the\s+rest)|complete\s+(?:it|the\s+task)|do\s+the\s+rest|pick\s+up\s+where|as\s+you\s+were|same\s+(?:as\s+before|thing)|and\s+then|go\s+ahead|yeah|yes|ok|okay|sure|right)/i;
 const readOnlyTools = ["list_files", "read_file", "search_files", "get_current_datetime", "get_config", "list_memories", "search_memory", "get_plan"];
-const MANAGED_CONTEXT_MARKER = "[vibeLM:managed-context]";
 // Thresholds for telling a real mid-conversation restart/roll apart from a genuinely new/different
 // chat on a historyFingerprint mismatch (see bootstrapSessionState). Only treat it as a new
 // conversation — and skip carrying over the old plan — when the *previous* history was substantial
@@ -124,29 +168,9 @@ type MemoryScope = "session" | "workspace" | "research" | "all";
 let activeMaxOrchestratorTurns = DEFAULT_MAX_ORCHESTRATOR_TURNS;
 
 
-type ContextWindowCacheEntry = {
-  modelKey: string;
-  contextWindow: number;
-  ts: number;
-};
-
-let cachedContextWindow: ContextWindowCacheEntry | null = null;
 
 type ReasoningEffort = "off" | "low" | "medium" | "high";
 
-// Info about the currently loaded model, read from LM Studio's native REST API. `loadedContextLength`
-// is the context the user ACTUALLY configured for this load (LM Studio also exposes a larger
-// `max_context_length` — the model's ceiling — which is NOT what the session runs at). `arch` picks the
-// thinking-control directive. Cached with a short TTL so we don't hit the API on every message.
-const LOADED_MODEL_CACHE_TTL_MS = 30_000;
-type LoadedModelInfo = { arch: string; loadedContextLength: number | null };
-let cachedLoadedModelInfo: { info: LoadedModelInfo; ts: number } | null = null;
-
-// Test-only: force the next fetchLoadedModelInfo() call to hit the network again instead of serving
-// a stale cached arch from an earlier test in the same process.
-export function __resetLoadedModelInfoCacheForTests(): void {
-  cachedLoadedModelInfo = null;
-}
 
 let _bridgeActive = false;
 let _bridgePrompt = "";
@@ -162,92 +186,6 @@ let _bridgeConsecutiveFailures = 0;
 const BRIDGE_MAX_CONSECUTIVE_FAILURES = 3;
 let _bridgeClient: LMStudioClient | null = null;
 
-function makeModelCacheKey(model: { identifier?: string; modelKey?: string; path?: string } | null | undefined): string {
-  return [model?.identifier, model?.modelKey, model?.path].filter((part) => typeof part === "string" && part.trim().length > 0).join("::");
-}
-
-async function resolveLoadedContextWindow(ctl?: any): Promise<ContextWindowCacheEntry | null> {
-  try {
-    const loadedModels = await ctl?.client?.llm?.listLoaded?.();
-    if (!Array.isArray(loadedModels) || loadedModels.length === 0) {
-      return null;
-    }
-    const config = readConfigSync();
-    const preferred = (config as any).preferredModel;
-    const selected = pickBestLoadedModel(loadedModels, preferred) || loadedModels[0];
-    if (!selected) {
-      return null;
-    }
-    const contextWindow = await readLoadedModelContextWindow(selected);
-    if (typeof contextWindow === "number" && contextWindow > 0) {
-      return {
-        modelKey: makeModelCacheKey(selected),
-        contextWindow,
-        ts: Date.now(),
-      };
-    }
-  } catch (err) {
-    console.error("[AgenticTools] resolveLoadedContextWindow failed, falling back to default context window:", err);
-  }
-  return null;
-}
-
-function pickBestLoadedModel(models: Array<{ identifier?: string; modelKey?: string; path?: string }>, preferred?: string) {
-  if (!models.length) return null;
-  if (preferred) {
-    const match = models.find((m) => [m.identifier, m.modelKey, m.path].some((value) => typeof value === "string" && value.includes(preferred)));
-    if (match) return match;
-  }
-  return models[0];
-}
-
-async function readLoadedModelContextWindow(model: any): Promise<number | null> {
-  const direct = model?.contextLength ?? model?.max_context_length;
-  if (typeof direct === "number" && direct > 0) {
-    return direct;
-  }
-  try {
-    const info = await model?.getModelInfo?.();
-    const ctx = info?.contextLength ?? info?.max_context_length;
-    if (typeof ctx === "number" && ctx > 0) {
-      return ctx;
-    }
-  } catch (err) {
-    console.error("[AgenticTools] readLoadedModelContextWindow failed, falling back to default context window:", err);
-  }
-  return null;
-}
-
-// The window the loaded model runs at, before applying the effective-context cap. Prefers the REST
-// API's `loaded_context_length` (what the user configured) and only falls back to the SDK path — which
-// reports the model's max ceiling — when the REST value is unavailable.
-async function getReportedContextWindow(ctl?: any): Promise<number> {
-  const loadedContextLength = (await fetchLoadedModelInfo()).loadedContextLength;
-  if (typeof loadedContextLength === "number" && loadedContextLength > 0) {
-    return loadedContextLength;
-  }
-
-  const now = Date.now();
-  const resolved = await resolveLoadedContextWindow(ctl);
-  if (resolved) {
-    if (!cachedContextWindow || cachedContextWindow.modelKey !== resolved.modelKey || cachedContextWindow.contextWindow !== resolved.contextWindow) {
-      cachedContextWindow = resolved;
-    } else {
-      cachedContextWindow.ts = now;
-    }
-    return resolved.contextWindow;
-  }
-
-  if (cachedContextWindow) {
-    return cachedContextWindow.contextWindow;
-  }
-
-  return DEFAULT_CONTEXT_WINDOW;
-}
-
-async function getContextWindow(ctl?: any): Promise<number> {
-  return getReportedContextWindow(ctl);
-}
 
 const BINARY_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico",
@@ -298,21 +236,6 @@ async function getModel(): Promise<string | null> {
   }
 }
 
-function defaultConfig() {
-  return { workspacePath: homedir() };
-}
-
-function readConfigSync(): { workspacePath: string; preferredModel?: string; searchEndpoint?: string; vibeBridgePrompt?: string; vibeBridgeInterval?: number; vibeBridgeMaxDuration?: number } {
-  try {
-    const raw = existsSync(CONFIG_PATH) ? JSON.parse(readFileSync(CONFIG_PATH, "utf-8")) : {};
-    if (raw && typeof raw === "object" && !Array.isArray(raw) && "enabledTools" in raw) {
-      const { enabledTools, ...cleaned } = raw as Record<string, unknown>;
-      writeConfigSync(cleaned);
-      return { ...defaultConfig(), ...cleaned };
-    }
-    return { ...defaultConfig(), ...raw };
-  } catch { return defaultConfig(); }
-}
 
 function readPluginConfigValue(ctl: any, keys: string[]): unknown {
   try {
@@ -327,6 +250,124 @@ function readPluginConfigValue(ctl: any, keys: string[]): unknown {
     console.error(`[AgenticTools] readPluginConfigValue failed for keys [${keys.join(", ")}], falling back to hardcoded defaults:`, err);
   }
   return undefined;
+}
+
+// Tokens the tool definitions currently exposed to LM Studio occupy in every prompt. Published by
+// toolsProvider() once the array for this request is assembled, and read by every budget
+// computation afterwards. Finding D of the context audit: this is usually the single largest fixed
+// cost in a small window, and before this it was counted by nothing.
+let activeToolSchemaTokens = 0;
+/** Tool names withheld by the last pruning pass, so get_config and the log can say what is missing. */
+let lastWithheldToolNames: string[] = [];
+
+// Budget settings resolved for the current request, published by toolsProvider() the same way
+// activeMaxOrchestratorTurns is. Tool implementations run under a ToolCallContext, which carries no
+// plugin config at all, so without a published copy every budget decision taken inside a tool call
+// would silently revert to the defaults and ignore whatever the user configured.
+type BudgetSettings = {
+  contextLength: number | null;
+  reservedOutputTokens: number;
+  toolSchemaBudget: number;
+  compactionThreshold: number;
+  compactionFloor: number;
+};
+let activeBudgetSettings: BudgetSettings = {
+  contextLength: null,
+  reservedOutputTokens: DEFAULT_RESERVED_OUTPUT_TOKENS,
+  toolSchemaBudget: DEFAULT_TOOL_SCHEMA_BUDGET,
+  compactionThreshold: DEFAULT_COMPACTION_THRESHOLD,
+  compactionFloor: DEFAULT_COMPACTION_FLOOR,
+};
+
+function resolveContextLengthSetting(ctl?: any): number | null {
+  return readNumericSetting(ctl, "contextLength") ?? activeBudgetSettings.contextLength;
+}
+
+function resolveReservedOutputTokens(ctl?: any): number {
+  const raw = readNumericSetting(ctl, "reservedOutputTokens");
+  return raw !== null && raw >= 0 ? Math.floor(raw) : activeBudgetSettings.reservedOutputTokens;
+}
+
+function resolveToolSchemaBudget(ctl?: any): number {
+  const raw = readNumericSetting(ctl, "toolSchemaBudget");
+  return raw !== null && raw >= 0 ? Math.floor(raw) : activeBudgetSettings.toolSchemaBudget;
+}
+
+// The two compaction settings are stored as whole percentages, because that is what an LM Studio
+// slider can present, and consumed as ratios.
+function resolveCompactionThreshold(ctl?: any): number {
+  const raw = readNumericSetting(ctl, "compactionThreshold");
+  return raw !== null && raw > 0 ? Math.min(0.95, Math.max(0.2, raw / 100)) : activeBudgetSettings.compactionThreshold;
+}
+
+function resolveCompactionFloor(ctl?: any): number {
+  const raw = readNumericSetting(ctl, "compactionFloor");
+  return raw !== null && raw > 0 ? Math.min(0.9, Math.max(0.1, raw / 100)) : activeBudgetSettings.compactionFloor;
+}
+
+/** Reads every budget knob off a live controller, for publishing into activeBudgetSettings. */
+function resolveBudgetSettings(ctl?: any): BudgetSettings {
+  return {
+    contextLength: readNumericSetting(ctl, "contextLength"),
+    reservedOutputTokens: resolveReservedOutputTokens(ctl),
+    toolSchemaBudget: resolveToolSchemaBudget(ctl),
+    compactionThreshold: resolveCompactionThreshold(ctl),
+    compactionFloor: resolveCompactionFloor(ctl),
+  };
+}
+
+/** Everything spoken for before a single history token is counted. */
+function currentBudgetDeductions(ctl?: any): BudgetDeductions {
+  return {
+    reservedOutputTokens: resolveReservedOutputTokens(ctl),
+    toolSchemaTokens: activeToolSchemaTokens,
+    safetyMargin: COMPACT_CONTEXT_SAFETY_MARGIN,
+  };
+}
+
+/**
+ * The key the learned prompt-token correction is filed under. Architecture rather than model
+ * identifier: the correction being learned is chat-template overhead, which is a property of the
+ * family, and the arch is the one identifier reachable from every code path here — the preprocessor
+ * never sees a model handle at all.
+ */
+async function calibrationKey(): Promise<string> {
+  return (await getLoadedModelArch()) || "default";
+}
+
+/**
+ * How big the prompt really is. Exact through the model's own tokenizer where one is reachable;
+ * otherwise chars/4 corrected by whatever `onPredictionCompleted` has learned about this family.
+ *
+ * The cheap estimate gates the expensive path: exact counting costs RPC round trips, and on a short
+ * conversation nothing downstream can change based on the answer.
+ */
+async function measurePromptTokens(
+  ctl: any,
+  historyText: string,
+  currentText: string,
+  compactAtTokens: number,
+): Promise<{ tokens: number; exact: boolean }> {
+  const stripped = stripManagedContextBlocks(historyText);
+  const roughTokens = estimateTokens([stripped, currentText].filter(Boolean).join("\n"));
+  if (roughTokens < Math.floor(compactAtTokens * 0.5)) {
+    return { tokens: roughTokens, exact: false };
+  }
+
+  let chat: unknown = null;
+  try {
+    chat = await ctl?.pullHistory?.();
+  } catch (err) {
+    console.error("[AgenticTools] pullHistory failed while measuring the prompt; measuring text instead:", err);
+  }
+
+  // pullHistory omits the message being preprocessed, so the current turn is counted separately and
+  // added on. Both halves have to be exact for the total to be.
+  const history = await countPromptTokens(ctl, chat ?? stripped);
+  const current = currentText ? await countPromptTokens(ctl, currentText) : { tokens: 0, exact: history.exact, templated: false };
+  const exact = history.exact && current.exact;
+  const tokens = history.tokens + current.tokens;
+  return exact ? { tokens, exact } : { tokens: applyCalibration(await calibrationKey(), tokens), exact };
 }
 
 function resolveMaxOrchestratorTurns(ctl?: any): number {
@@ -355,51 +396,6 @@ function resolveReasoningEffort(ctl?: any): ReasoningEffort {
   return DEFAULT_REASONING_EFFORT;
 }
 
-// Read the loaded model's arch + configured (loaded) context length from LM Studio's native REST API,
-// which reports `arch`, per-model `state`, and `loaded_context_length`. Cached with a short TTL.
-// Pure parse of the /api/v0/models payload: pick the loaded model (or first entry) and read its arch +
-// configured context length. Deliberately reads `loaded_context_length`, never `max_context_length`.
-export function parseLoadedModelInfo(data: { data?: Array<{ arch?: string; state?: string; loaded_context_length?: number }> } | null | undefined): LoadedModelInfo {
-  const loaded = data?.data?.find((m) => m.state === "loaded") ?? data?.data?.[0];
-  return {
-    arch: typeof loaded?.arch === "string" ? loaded.arch : "",
-    loadedContextLength: typeof loaded?.loaded_context_length === "number" && loaded.loaded_context_length > 0
-      ? loaded.loaded_context_length
-      : null,
-  };
-}
-
-// Test seam. toolsProvider() has to know the loaded model's architecture (Harmony families must not
-// be offered `amend` — see the tool assembly below), which would otherwise make the tool list depend
-// on whichever model the developer happens to have loaded in LM Studio while running the suite.
-// Tests pin this instead of reaching the network; production never sets it.
-let loadedModelInfoOverride: LoadedModelInfo | null = null;
-export function setLoadedModelInfoOverride(info: LoadedModelInfo | null): void {
-  loadedModelInfoOverride = info;
-}
-
-async function fetchLoadedModelInfo(): Promise<LoadedModelInfo> {
-  if (loadedModelInfoOverride) return loadedModelInfoOverride;
-  const now = Date.now();
-  if (cachedLoadedModelInfo && now - cachedLoadedModelInfo.ts < LOADED_MODEL_CACHE_TTL_MS) {
-    return cachedLoadedModelInfo.info;
-  }
-  try {
-    const resp = await fetch(`${API_BASE}/api/v0/models`, { signal: AbortSignal.timeout(5000) });
-    if (resp.ok) {
-      const info = parseLoadedModelInfo(await resp.json());
-      cachedLoadedModelInfo = { info, ts: now };
-      return info;
-    }
-  } catch (err) {
-    console.error("[AgenticTools] fetchLoadedModelInfo failed, falling back to SDK context/arch resolution:", err);
-  }
-  return { arch: "", loadedContextLength: null };
-}
-
-async function getLoadedModelArch(): Promise<string> {
-  return (await fetchLoadedModelInfo()).arch;
-}
 
 // Pure mapping from (effort, arch) to a thinking-control directive appended to the outgoing prompt.
 // Each family gets its native control where one exists, and every level (off/low/medium/high) must
@@ -490,11 +486,6 @@ function resolveEnabledToolNames(ctl?: any): string[] {
   return dedupeTags([...DEFAULT_ENABLED_TOOL_NAMES, "amend"]);
 }
 
-function writeConfigSync(config: Record<string, unknown>): void {
-  const dir = dirname(CONFIG_PATH);
-  if (!existsSync(dir)) require("fs").mkdirSync(dir, { recursive: true });
-  require("fs").writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), "utf-8");
-}
 
 function getWorkspace(sessionDir?: string): string {
   const config = readConfigSync();
@@ -688,9 +679,6 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function normalizeHistoryText(text: string): string {
-  return text.replace(/\r\n/g, "\n").trim();
-}
 
 export function composeHistoryText(systemPrompt: string, historyText: string): string {
   const normalizedSystemPrompt = normalizeHistoryText(systemPrompt);
@@ -703,14 +691,6 @@ export function composeHistoryText(systemPrompt: string, historyText: string): s
   return `${normalizedSystemPrompt}\n${normalizedHistoryText}`.trim();
 }
 
-function stripManagedContextBlocks(historyText: string): string {
-  const normalized = normalizeHistoryText(historyText);
-  if (!normalized.includes(MANAGED_CONTEXT_MARKER)) {
-    return normalized;
-  }
-  const managedBlock = new RegExp(`${escapeRegExp(MANAGED_CONTEXT_MARKER)}[\\s\\S]*?(?=\\n{2,}|$)`, "g");
-  return normalized.replace(managedBlock, "").replace(/\n{3,}/g, "\n\n").trim();
-}
 
 function fingerprintHistoryText(historyText: string): string {
   return createHash("sha256").update(stripManagedContextBlocks(historyText), "utf-8").digest("hex");
@@ -786,6 +766,18 @@ function writeRuntimeStateSync(state: SessionState): void {
   try {
     const dir = dirname(RUNTIME_STATE_PATH);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    // contextBudget.ts files the learned per-model token calibration under `tokenCalibration` in
+    // this same file. This function rewrites the file wholesale, so without carrying that key over
+    // every session-state write would erase everything calibration had learned.
+    const existing: Record<string, unknown> = (() => {
+      try {
+        if (!existsSync(RUNTIME_STATE_PATH)) return {};
+        const parsed = JSON.parse(readFileSync(RUNTIME_STATE_PATH, "utf-8"));
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        return {};
+      }
+    })();
     const payload: PersistedSessionState = {
       version: 1,
       sessionId: state.sessionId,
@@ -802,7 +794,11 @@ function writeRuntimeStateSync(state: SessionState): void {
       lastHandoffSummary: state.lastHandoffSummary,
       lastHandoffTurn: state.lastHandoffTurn,
     };
-    writeFileSync(RUNTIME_STATE_PATH, JSON.stringify(payload, null, 2), "utf-8");
+    writeFileSync(
+      RUNTIME_STATE_PATH,
+      JSON.stringify(existing.tokenCalibration ? { ...payload, tokenCalibration: existing.tokenCalibration } : payload, null, 2),
+      "utf-8",
+    );
   } catch (err) {
     console.error("[AgenticTools] writeRuntimeStateSync failed, session state was not persisted:", err);
   }
@@ -1153,13 +1149,6 @@ function memoryFilterForScope(scope: MemoryScope, workspace: string, sessionId: 
   return { workspace, scope: "workspace" };
 }
 
-function estimateTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 4));
-}
-
-export function estimateCharsFromTokens(tokens: number): number {
-  return Math.max(1, tokens * 4);
-}
 
 export function capWebFetchContentToTokenBudget<T extends { content: string; truncated?: boolean; sourceUrl?: string }>(
   result: T,
@@ -1183,9 +1172,6 @@ export function capWebFetchContentToTokenBudget<T extends { content: string; tru
   };
 }
 
-function hardPromptBudgetLimit(contextWindow: number): number {
-  return Math.max(512, Math.floor(contextWindow * PROMPT_BUDGET_RATIO));
-}
 
 // How to tell the model to deliver a final answer. Harmony families are not offered the `amend`
 // tool (it collides with their native `final` channel — see the tool assembly in toolsProvider), so
@@ -1197,36 +1183,6 @@ export function finishInstruction(harmony: boolean): string {
     : "call amend with the best available handoff";
 }
 
-export function buildPromptBudgetReport(
-  historyText: string,
-  rewrittenText: string,
-  contextWindow: number,
-  rollingWindowTriggerTokens: number = Math.floor(contextWindow * 0.50),
-): {
-  estimatedTokens: number;
-  hardLimitTokens: number;
-  safetyMargin: number;
-  rollingWindowTriggerTokens: number;
-  rollingWindowTriggerCharsApprox: number;
-  overflow: boolean;
-  nearLimit: boolean;
-} {
-  const stripped = stripManagedContextBlocks(historyText);
-  const combined = rewrittenText && stripped.includes(rewrittenText)
-    ? stripped
-    : [stripped, rewrittenText].filter(Boolean).join("\n");
-  const estimatedTokens = estimateTokens(combined);
-  const hardLimitTokens = hardPromptBudgetLimit(contextWindow);
-  return {
-    estimatedTokens,
-    hardLimitTokens,
-    safetyMargin: COMPACT_CONTEXT_SAFETY_MARGIN,
-    rollingWindowTriggerTokens,
-    rollingWindowTriggerCharsApprox: estimateCharsFromTokens(rollingWindowTriggerTokens),
-    overflow: estimatedTokens > hardLimitTokens,
-    nearLimit: estimatedTokens >= rollingWindowTriggerTokens,
-  };
-}
 
 function estimateRecentSessionPromptTokens(session: SessionLog, state: SessionState): number {
   const recentTurns = session.readRecentTurns(COMPACT_CONTEXT_MAX_RECENT_TURNS, currentSessionId(state));
@@ -1898,14 +1854,34 @@ function formatCompactHandoff(state: CompactContextResult, workspace?: string): 
   return lines.join("\n");
 }
 
+/**
+ * Whether the session should be compacted now.
+ *
+ * Retargeted onto the real prompt. It used to size vibeLM's own JSONL journal against 50% of the
+ * raw context window, which is a proxy for the wrong quantity twice over: the journal is the record
+ * of what happened, not the prompt LM Studio is about to process, and the raw window ignores the
+ * output room and tool definitions that are spoken for before any history is counted. The
+ * preprocessor publishes its measurement of the actual prompt (exact where a tokenizer is
+ * reachable), and that is what this compares against the compaction threshold. The journal estimate
+ * survives only as the fallback for when no measurement has been taken yet — e.g. an unattended
+ * bridge session that has not been through the preprocessor.
+ */
 function shouldAutoCompactSession(
   session: SessionLog,
   state: SessionState,
   contextWindow: number,
-  triggerRatio: number = 0.50,
+  deductions: BudgetDeductions = {},
+  threshold: number = DEFAULT_COMPACTION_THRESHOLD,
+  floor: number = DEFAULT_COMPACTION_FLOOR,
 ): boolean {
   if (state.turnCounter < COMPACT_CONTEXT_TRIGGER_TURNS) return false;
   if (state.turnCounter - state.lastCompactionTurn < COMPACT_CONTEXT_MIN_GAP_TURNS) return false;
+
+  const { compactAtTokens } = compactionBand(contextWindow, deductions, threshold, floor);
+
+  const measured = getLastPromptMeasurement(currentSessionId(state));
+  if (measured) return measured.tokens >= compactAtTokens;
+
   const recentTurns = session.readRecentTurns(COMPACT_CONTEXT_MAX_RECENT_TURNS, currentSessionId(state));
   if (recentTurns.length === 0) return false;
   const text = recentTurns.map((entry) => {
@@ -1916,8 +1892,7 @@ function shouldAutoCompactSession(
       payload?.name || "",
     ].join("\n");
   }).join("\n");
-  const tokenEstimate = estimateTokens(text);
-  return tokenEstimate >= Math.floor(contextWindow * triggerRatio);
+  return estimateTokens(text) >= compactAtTokens;
 }
 
 function saveCompactContext(
@@ -2007,6 +1982,69 @@ async function compactSessionContext(
   return { ok: true, data: compact };
 }
 
+// How many turns a tool stays "recently used" for. Pruning must never withhold a tool the model is
+// actually working with — a tool that vanishes mid-task reads to the model as a capability it
+// imagined, and it will either retry it or give up on the step.
+const RECENT_TOOL_MEMORY_TURNS = 12;
+const recentToolUseTurns = new Map<string, number>();
+
+// Never withheld regardless of budget: the workspace/plan primitives the agent needs to orient, and
+// compact_context itself — dropping the tool that frees context, because context is tight, would be
+// the one failure this whole system exists to prevent.
+const ALWAYS_ON_TOOL_NAMES = new Set([
+  "set_workspace", "get_config", "compact_context",
+  "read_file", "list_files", "search_files", "write_file",
+  "create_plan", "update_plan_step", "get_plan", "amend",
+]);
+
+function recentlyUsedToolNames(state: SessionState): Set<string> {
+  const names = new Set<string>();
+  for (const [name, turn] of recentToolUseTurns) {
+    if (state.turnCounter - turn <= RECENT_TOOL_MEMORY_TURNS) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * Keeps the exposed tool definitions inside their token budget.
+ *
+ * Tool schemas are re-sent in full on every turn, so on a small window they are the largest fixed
+ * cost in the prompt (finding D). This is also the one region vibeLM controls outright — the array
+ * below is exactly what LM Studio receives — which is why pruning here is worth more than any
+ * amount of history trimming a preprocessor could attempt.
+ *
+ * Deliberately conservative: an always-on core and anything used in the last few turns are
+ * untouchable, the most expensive of what remains goes first, and everything withheld is returned
+ * so the log and get_config can say so out loud. A budget of 0 disables pruning entirely.
+ */
+export function pruneToolsToSchemaBudget(
+  tools: ReadonlyArray<any>,
+  budgetTokens: number,
+  protectedNames: ReadonlySet<string>,
+): { tools: any[]; withheld: string[]; toolSchemaTokens: number } {
+  const kept = [...tools];
+  const total = () => measureToolSchemaTokens(kept);
+  if (budgetTokens <= 0 || total() <= budgetTokens) {
+    return { tools: kept, withheld: [], toolSchemaTokens: total() };
+  }
+
+  const costs = measureToolSchemaTokensByName(tools);
+  const droppable = kept
+    .map((tool) => tool?.name as string)
+    .filter((name) => name && !ALWAYS_ON_TOOL_NAMES.has(name) && !protectedNames.has(name))
+    .sort((a, b) => (costs.get(b) ?? 0) - (costs.get(a) ?? 0));
+
+  const withheld: string[] = [];
+  for (const name of droppable) {
+    if (total() <= budgetTokens) break;
+    const index = kept.findIndex((tool) => tool?.name === name);
+    if (index < 0) continue;
+    kept.splice(index, 1);
+    withheld.push(name);
+  }
+  return { tools: kept, withheld, toolSchemaTokens: total() };
+}
+
 function wrapTool(toolDef: any, name: string, sessionState: SessionState = activeSessionState): any {
   const origImpl = toolDef.implementation;
   const state = sessionState;
@@ -2015,6 +2053,7 @@ function wrapTool(toolDef: any, name: string, sessionState: SessionState = activ
     implementation: async (args: Record<string, unknown>, ctx: any) => {
       const maxTurns = activeMaxOrchestratorTurns;
       state.turnCounter++;
+      recentToolUseTurns.set(name, state.turnCounter);
       if (state.resumedFromPersistedState) {
         state.resumedFromPersistedState = false;
       }
@@ -2087,7 +2126,17 @@ function wrapTool(toolDef: any, name: string, sessionState: SessionState = activ
         );
       }
 
-      if (name !== "compact_context" && shouldAutoCompactSession(log, state, await getContextWindow(ctx))) {
+      // ctx is a ToolCallContext, not the provider controller — it has no plugin config, so the
+      // budget knobs come from the copy toolsProvider() published for this request.
+      const autoCompactWindow = await resolveEffectiveContextWindow(ctx, activeBudgetSettings.contextLength);
+      if (name !== "compact_context" && shouldAutoCompactSession(
+        log,
+        state,
+        autoCompactWindow,
+        currentBudgetDeductions(),
+        activeBudgetSettings.compactionThreshold,
+        activeBudgetSettings.compactionFloor,
+      )) {
         const compact = await compactSessionContext(log, state, {
           saveToMemory: true,
           includeCode: true,
@@ -2161,6 +2210,7 @@ export async function toolsProvider(ctl: ToolsProviderController, client?: LMStu
   const sessionState = await bootstrapSessionState(ctl);
   activeSessionState = sessionState;
   activeMaxOrchestratorTurns = resolveMaxOrchestratorTurns(ctl);
+  activeBudgetSettings = resolveBudgetSettings(ctl);
 
   const setWorkspaceTool = wrapTool(tool({
     name: "set_workspace",
@@ -2231,9 +2281,16 @@ EXAMPLE: get_config()`,
       const config = readConfigSync();
       const session = getSessionLog();
       const workspace = requireWorkspace(ctl);
-      const promptEstimate = estimateRecentSessionPromptTokens(session, sessionState);
-      const contextWindow = await getContextWindow(ctl);
-      const effectiveRollingWindowTriggerTokens = Math.floor(contextWindow * 0.50);
+      // The measured prompt when the preprocessor has taken one this session; the journal estimate
+      // only as a fallback. get_config used to report the journal estimate as if it were the prompt,
+      // which meant the number the model was shown and the number the thresholds acted on were two
+      // different quantities.
+      const measured = getLastPromptMeasurement(currentSessionId(sessionState));
+      const promptTokens = measured?.tokens ?? estimateRecentSessionPromptTokens(session, sessionState);
+      const modelWindow = await getContextWindow(ctl);
+      const contextWindow = await resolveEffectiveContextWindow(ctl, resolveContextLengthSetting(ctl));
+      const deductions = currentBudgetDeductions(ctl);
+      const band = compactionBand(contextWindow, deductions, resolveCompactionThreshold(ctl), resolveCompactionFloor(ctl));
       return ok({
         workspace,
         sessionId: currentSessionId(sessionState),
@@ -2245,19 +2302,37 @@ EXAMPLE: get_config()`,
         totalTurnsLogged: session.totalTurnsLogged(),
         sessionWorkingDirectory: ctl.getWorkingDirectory(),
         maxOrchestratorTurns: activeMaxOrchestratorTurns,
-        rollingWindowTriggerTokens: effectiveRollingWindowTriggerTokens,
-        rollingWindowTriggerCharsApprox: estimateCharsFromTokens(effectiveRollingWindowTriggerTokens),
+        rollingWindowTriggerTokens: band.compactAtTokens,
+        rollingWindowTriggerCharsApprox: estimateCharsFromTokens(band.compactAtTokens),
         promptBudget: {
+          modelContextWindow: modelWindow,
           contextWindow,
-          hardLimitTokens: hardPromptBudgetLimit(contextWindow),
-          estimatedTokens: promptEstimate,
+          contextLengthSetting: activeBudgetSettings.contextLength ?? 0,
+          // Read straight from config.json rather than through contextGovernor.ts, which imports
+          // this module — asking it back would be a cycle. Reported here because "is the governor
+          // on?" is the first question any context-behaviour report has to answer.
+          contextGovernorEnabled: readConfigSync().contextGovernor === true,
+          reservedOutputTokens: deductions.reservedOutputTokens,
+          toolSchemaTokens: activeToolSchemaTokens,
+          toolsWithheldThisTurn: [...lastWithheldToolNames],
           safetyMargin: COMPACT_CONTEXT_SAFETY_MARGIN,
-          rollingWindowTriggerTokens: effectiveRollingWindowTriggerTokens,
-          rollingWindowTriggerCharsApprox: estimateCharsFromTokens(effectiveRollingWindowTriggerTokens),
-          risk: promptEstimate >= hardPromptBudgetLimit(contextWindow) ? "high" : promptEstimate >= Math.floor(hardPromptBudgetLimit(contextWindow) * 0.85) ? "medium" : "low",
-          recommendedOverflowPolicy: promptEstimate >= hardPromptBudgetLimit(contextWindow)
+          usableTokens: usablePromptTokens(contextWindow, deductions),
+          hardLimitTokens: band.hardLimitTokens,
+          compactAtTokens: band.compactAtTokens,
+          compactDownToTokens: band.compactDownToTokens,
+          promptTokens,
+          promptTokensAreMeasured: Boolean(measured),
+          promptTokensAreExact: Boolean(measured?.exact),
+          calibrationRatio: calibrationRatioFor(await calibrationKey()),
+          rollingWindowTriggerTokens: band.compactAtTokens,
+          rollingWindowTriggerCharsApprox: estimateCharsFromTokens(band.compactAtTokens),
+          risk: promptTokens >= band.hardLimitTokens ? "high" : promptTokens >= band.compactAtTokens ? "medium" : "low",
+          // The policy vibeLM actually sets on its own predictions, not a suggestion. Stated here so
+          // get_config and behavior cannot drift apart the way they had.
+          contextOverflowPolicy: BRIDGE_CONTEXT_OVERFLOW_POLICY,
+          recommendedOverflowPolicy: promptTokens >= band.hardLimitTokens
             ? "compact_context"
-            : promptEstimate >= effectiveRollingWindowTriggerTokens
+            : promptTokens >= band.compactAtTokens
               ? "rollingWindow"
               : "stopAtLimit",
         },
@@ -3131,10 +3206,34 @@ USE WHEN: the user asks to update a memory YOU CANNOT. Tell them to use save_mem
         const bridgeTickTools = resolveBridgeTickToolNames(resolveEnabledToolNames(ctl))
           .map((name) => bridgeToolMap[name]);
         const bridgeTickMaxTokens = resolveBridgeTickMaxTokens(await getLoadedModelArch());
+
+        // What vibeLM predicts this chat costs, so the engine's own count can be compared against
+        // it below. Measured through the model's tokenizer where possible — this is a real LLM
+        // handle, so it is.
+        const predicted = await countPromptTokens({ tokenSource: async () => model }, chat);
+        const tickCalibrationKey = await calibrationKey();
+
         await model.act(chat, bridgeTickTools, {
           maxPredictionRounds: resolveMaxThinkingSteps(ctl),
           signal: AbortSignal.timeout(VIBE_BRIDGE_TICK_TIMEOUT_MS),
+          // Explicitly set rather than merely recommended by get_config. Without it the tick runs
+          // under whatever the user's prediction config happens to say, which on `stopAtLimit` ends
+          // an otherwise healthy unattended tick with a context-length error.
+          contextOverflowPolicy: BRIDGE_CONTEXT_OVERFLOW_POLICY,
           ...(bridgeTickMaxTokens !== undefined ? { maxTokens: bridgeTickMaxTokens } : {}),
+          // `stats.promptTokensCount` is the only ground truth in the system: it includes the chat
+          // template's scaffolding and everything else downstream of what a plugin can observe.
+          // Comparing it against `predicted` is what turns vibeLM's accounting from "an estimate of
+          // the part we can see" into a corrected estimate of the whole prompt.
+          onPredictionCompleted: (result: any) => {
+            const measuredPromptTokens = result?.stats?.promptTokensCount;
+            if (typeof measuredPromptTokens !== "number" || measuredPromptTokens <= 0) return;
+            recordPromptMeasurement(currentSessionId(activeSessionState), measuredPromptTokens, true);
+            const entry = calibrateAgainstMeasuredPrompt(tickCalibrationKey, predicted.tokens, measuredPromptTokens);
+            if (entry) {
+              console.log(`[vibe_bridge] Prompt calibration for ${tickCalibrationKey}: predicted ${predicted.tokens}, measured ${measuredPromptTokens}, ratio now ${entry.ratio.toFixed(3)} (${entry.samples} samples)`);
+            }
+          },
         });
 
         _bridgeConsecutiveFailures = 0;
@@ -3379,6 +3478,21 @@ DEBUGGING LOOP: This is step 3 of the debugging cycle. After capturing state (st
     }
   }
 
+  // Measure what this array costs, and prune it if the user capped that cost. Both numbers are
+  // published module-wide because everything downstream — the pressure warning, auto-compaction,
+  // get_config — has to budget against the prompt that is actually being sent, tool definitions
+  // included.
+  const pruned = pruneToolsToSchemaBudget(
+    allTools,
+    resolveToolSchemaBudget(ctl),
+    recentlyUsedToolNames(sessionState),
+  );
+  activeToolSchemaTokens = pruned.toolSchemaTokens;
+  lastWithheldToolNames = pruned.withheld;
+  if (pruned.withheld.length > 0) {
+    console.log(`[AgenticTools] Tool definitions trimmed to ${pruned.toolSchemaTokens} tokens; withheld this turn: ${pruned.withheld.join(", ")}`);
+  }
+
   // The "Vibe Bridge" toggle in plugin settings is meant to directly control the keep-alive loop,
   // not just expose a tool the model has to remember to call. If it's on and nothing is running
   // yet, arm it here using configured defaults (same resolve path as the tool's "start" action) —
@@ -3389,7 +3503,7 @@ DEBUGGING LOOP: This is step 3 of the debugging cycle. After capturing state (st
     startBridge({});
   }
 
-  return allTools;
+  return pruned.tools;
 }
 
 async function preprocessMessageCore(text: string, ctl?: PromptPreprocessorController): Promise<string | null> {
@@ -3557,20 +3671,17 @@ async function describeContextPressure(
   ctl?: any,
 ): Promise<string | null> {
   try {
-    const modelWindow = await getContextWindow(ctl);
-    const configured = readNumericSetting(ctl, "contextLength");
-    const window = configured && configured > 0
-      ? Math.min(configured, modelWindow)
-      : modelWindow;
-
-    // buildPromptBudgetReport's default trigger is 50% of the window, but the
-    // hard budget is PROMPT_BUDGET_RATIO (0.30) of it — so the default "near
-    // limit" line sits ABOVE the hard limit and can only be crossed once the
-    // prompt already overflowed. As an early warning it was unreachable. Warn
-    // at a fraction of the hard limit instead, which is genuinely earlier.
-    const hardLimit = hardPromptBudgetLimit(window);
-    const trigger = Math.max(256, Math.floor(hardLimit * CONTEXT_PRESSURE_TRIGGER_RATIO));
-    const report = buildPromptBudgetReport(historyText, currentText, window, trigger);
+    const window = await resolveEffectiveContextWindow(ctl, resolveContextLengthSetting(ctl));
+    const deductions = currentBudgetDeductions(ctl);
+    // One ladder now: usable = window − output room − tool schemas − margin; hard limit is a ratio
+    // of usable; the warning fires at the compaction threshold of the hard limit. "Near limit" is
+    // therefore below "overflow" by construction. Previously the default warning line (50% of the
+    // window) sat ABOVE the hard limit (30% of the window), so as an early warning it was
+    // unreachable — it could only be crossed after the thing it warned about had already happened.
+    const { compactAtTokens } = compactionBand(window, deductions, resolveCompactionThreshold(ctl), resolveCompactionFloor(ctl));
+    const measured = await measurePromptTokens(ctl, historyText, currentText, compactAtTokens);
+    recordPromptMeasurement(currentSessionId(activeSessionState), measured.tokens, measured.exact);
+    const report = buildPromptBudgetReport(historyText, currentText, window, compactAtTokens, deductions, measured.tokens);
 
     // Once the prompt is ALREADY over the limit, appending a directive makes it
     // larger at the worst possible moment. That case belongs to LM Studio's
@@ -3581,7 +3692,8 @@ async function describeContextPressure(
     // was previously unused: nothing read nearLimit, so a long session sailed
     // past it and died at the hard limit instead.
     if (report.nearLimit) {
-      return `[CONTEXT PRESSURE: about ${report.estimatedTokens} tokens used of a ${window}-token window. Call compact_context soon to summarize progress and free room, and prefer small tool results (for example debug_capture_state with includeDOM false and no screenshot).]`;
+      const counted = measured.exact ? "measured" : "estimated";
+      return `[CONTEXT PRESSURE: about ${report.estimatedTokens} tokens (${counted}) of a ${report.hardLimitTokens}-token usable budget, from a ${window}-token window with ${report.toolSchemaTokens} tokens of tool definitions and ${report.reservedOutputTokens} reserved for your answer. Call compact_context soon to summarize progress and free room, and prefer small tool results (for example debug_capture_state with includeDOM false and no screenshot).]`;
     }
     return null;
   } catch {
@@ -3596,21 +3708,105 @@ export function getBridgeHandoverForTest(): string[] {
 
 /** Exposes the window the pressure check will use, so tests can size input against it. */
 export async function getEffectiveContextWindowForTest(ctl?: any): Promise<number> {
-  const modelWindow = await getContextWindow(ctl);
-  const configured = readNumericSetting(ctl, "contextLength");
-  return configured && configured > 0 ? Math.min(configured, modelWindow) : modelWindow;
+  return resolveEffectiveContextWindow(ctl, resolveContextLengthSetting(ctl));
 }
 
-/** Reads a numeric plugin setting, tolerating both bare and `tools.`-prefixed keys. */
-function readNumericSetting(ctl: any, key: string): number | null {
+/** Exposes the budget deductions (output room, tool schemas, margin) the thresholds are built on. */
+export function getBudgetDeductionsForTest(ctl?: any): BudgetDeductions {
+  return currentBudgetDeductions(ctl);
+}
+
+/** Exposes what the last tool-pruning pass withheld, and what the exposed set costs. */
+export function getToolSchemaAccountingForTest(): { toolSchemaTokens: number; withheld: string[] } {
+  return { toolSchemaTokens: activeToolSchemaTokens, withheld: [...lastWithheldToolNames] };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 2 seams.
+//
+// The context governor (src/contextGovernor.ts) owns the whole generation loop when it is enabled,
+// so it needs the same durable state this module maintains: the pinned head, the session id every
+// measurement is filed under, and the resolved budget knobs. It imports from here — never the other
+// way round — so the dependency stays acyclic and the governor can be dropped without touching a
+// line of the tools path.
+
+export type { BudgetSettings };
+
+/**
+ * Rebuilds the pinned head for the governor's view, from the same durable state the preprocessor
+ * uses. Bootstrapping first is what binds the governor to the live session: a PredictionLoopHandler
+ * controller does expose pullHistory(), so unlike toolsProvider() this call can resolve session
+ * identity from real history.
+ */
+export async function buildGovernorPinnedHead(ctl: any, maxChars: number): Promise<string | null> {
+  activeSessionState = await bootstrapSessionState(ctl);
+  return buildContextSpine(getSessionLog(), activeSessionState, maxChars);
+}
+
+/** Publishes the budget knobs off a live controller, and hands the governor the resolved copy. */
+export function publishBudgetSettings(ctl?: any): BudgetSettings {
+  activeBudgetSettings = resolveBudgetSettings(ctl);
+  return { ...activeBudgetSettings };
+}
+
+/** The session id every prompt measurement and memory write is filed under. */
+export function activeSessionIdForGovernor(): string {
+  return currentSessionId(activeSessionState);
+}
+
+/**
+ * The journal-derived digest of what this session has actually done, for the governed view.
+ *
+ * This is `compact_context`'s own state builder, read-only: no memory writes, no session-state
+ * mutation, because the governor runs it on every turn that is over pressure. It summarizes
+ * vibeLM's JSONL turn log rather than the chat, so it stays accurate even for the stretch of
+ * history the governed view condenses away — which is exactly the region it is standing in for.
+ */
+export function buildGovernorDigest(maxTokens: number): string | null {
   try {
-    const cfg = ctl?.getPluginConfig?.();
-    if (!cfg?.get) return null;
-    const v = cfg.get(`tools.${key}`) ?? cfg.get(key);
-    return typeof v === "number" && Number.isFinite(v) ? v : null;
-  } catch {
+    const compact = buildCompactContextState(getSessionLog(), activeSessionState, {
+      maxTokens: Math.max(200, maxTokens),
+      includeCode: false,
+    });
+    const sections: string[] = [];
+    if (compact.completedSteps.length) sections.push(`[Done]\n${compact.completedSteps.slice(0, 12).map((s) => `  - ${s}`).join("\n")}`);
+    if (compact.openIssues.length) sections.push(`[Open issues]\n${compact.openIssues.slice(0, 8).map((s) => `  - ${s}`).join("\n")}`);
+    if (compact.importantPaths.length) sections.push(`[Files touched]\n${compact.importantPaths.slice(0, 12).map((s) => `  - ${s}`).join("\n")}`);
+    if (compact.nextActions.length) sections.push(`[Next]\n${compact.nextActions.slice(0, 6).map((s) => `  - ${s}`).join("\n")}`);
+    if (sections.length === 0) return null;
+    return `${MANAGED_CONTEXT_MARKER}\n[Session digest — what this session has already done. Established, do not redo or restate:]\n${sections.join("\n")}`;
+  } catch (err) {
+    console.error("[AgenticTools] Could not build the session digest for the governed view:", err);
     return null;
   }
+}
+
+/**
+ * The turn's round allowance, as an `.act` round limit.
+ *
+ * "Max Orchestrator Turns" is the user's cap on tool rounds, and 0 means "no cap" — which `.act`
+ * cannot express, so the shipped default stands in for it.
+ */
+export function governorMaxPredictionRounds(): number {
+  return activeMaxOrchestratorTurns > 0 ? Math.max(2, activeMaxOrchestratorTurns) : DEFAULT_MAX_ORCHESTRATOR_TURNS;
+}
+
+/**
+ * Reads a numeric plugin setting, tolerating both bare and `tools.`-prefixed keys.
+ *
+ * Must go through readPluginConfigValue. The SDK's implementation is
+ * `getPluginConfig(configSchematics) { return configSchematics.parse(this.pluginConfig); }` —
+ * there is no default parameter and no guard, so calling it with no argument throws
+ * `TypeError: Cannot read properties of undefined (reading 'parse')`. This function used to do
+ * exactly that and swallow the throw in a bare `catch`, which pinned every caller to null: the
+ * user-facing "Context Length (tokens)" setting had never once taken effect in any shipped build.
+ * It went unnoticed because makeCtl in tests/cascade.test.ts stubs `getPluginConfig: () => ...`,
+ * ignoring its argument — a double more permissive than the real SDK. That double now asserts the
+ * argument is passed, so this class of bug fails the suite instead of shipping silently.
+ */
+function readNumericSetting(ctl: any, key: string): number | null {
+  const raw = readPluginConfigValue(ctl, [`tools.${key}`, key]);
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
 }
 
 // The pinned "head" of a cut-the-middle retention strategy. When the host rolls raw history it drops
@@ -3637,9 +3833,6 @@ function isGoalLikeMessage(t: string): boolean {
 
 // Hard ceiling on pinned facts even if the char budget would allow more — keeps the head scannable.
 const SPINE_MAX_FACTS = 15;
-export function headBudgetChars(contextWindow: number): number {
-  return estimateCharsFromTokens(Math.max(256, Math.floor(contextWindow * HEAD_BUDGET_RATIO)));
-}
 // Assemble the pinned head tier-by-tier under a char budget, highest priority first:
 //   Tier 1 (pinned):  goal + plan step statuses — always included.
 //   Tier 2 (fill):    established facts, newest-first, as many as the remaining budget allows.

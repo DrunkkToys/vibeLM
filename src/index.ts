@@ -3,6 +3,7 @@ console.log("[ENTRY] dist/index.js loaded");
 import { type PluginContext, type ChatMessage, LMStudioClient } from "@lmstudio/sdk";
 import { configSchematics } from "./config";
 import { toolsProvider, preprocessMessage, reasoningDirectiveForSession } from "./toolsProvider";
+import { isContextGovernorEnabled, runContextGovernor } from "./contextGovernor";
 
 export async function main(context: PluginContext) {
   console.log("[AgenticTools] main() called");
@@ -26,13 +27,35 @@ export async function main(context: PluginContext) {
     ? new LMStudioClient({ clientIdentifier, clientPasskey, baseUrl })
     : null;
 
-  console.log("[AgenticTools] Registering tools provider...");
-  try {
-    context.withConfigSchematics(configSchematics);
-    context.withToolsProvider((ctl) => toolsProvider(ctl, bridgeClient));
-  } catch (error) {
-    console.error("[AgenticTools] Failed to register tools provider.");
-    throw error;
+  context.withConfigSchematics(configSchematics);
+
+  // Exactly one of these two, never both: the SDK throws "PredictionLoopHandler cannot be used with
+  // a tools provider" if both are registered, and a throw out of main() means entry.ts never calls
+  // initCompleted() — which the user sees as a plugin stuck on "Initializing plugin…" forever.
+  //
+  // The tools provider is the default and the fallback. The context governor takes the whole
+  // generation loop (and with it rendering and reasoning-channel routing, the v0.2.9–0.2.11
+  // regression), so it only runs when explicitly switched on in config.json, and any failure to
+  // register it falls back to the tools provider rather than propagating.
+  let governorRegistered = false;
+  if (isContextGovernorEnabled()) {
+    console.log("[AgenticTools] Context governor enabled — registering the prediction loop handler...");
+    try {
+      context.withPredictionLoopHandler((ctl) => runContextGovernor(ctl, bridgeClient));
+      governorRegistered = true;
+    } catch (error) {
+      console.error("[AgenticTools] Failed to register the context governor; falling back to the tools provider.", error);
+    }
+  }
+
+  if (!governorRegistered) {
+    console.log("[AgenticTools] Registering tools provider...");
+    try {
+      context.withToolsProvider((ctl) => toolsProvider(ctl, bridgeClient));
+    } catch (error) {
+      console.error("[AgenticTools] Failed to register tools provider.");
+      throw error;
+    }
   }
 
   console.log("[AgenticTools] Registering prompt preprocessor...");
@@ -60,5 +83,5 @@ export async function main(context: PluginContext) {
     throw error;
   }
 
-  console.log("[AgenticTools] Tools provider registered.");
+  console.log(`[AgenticTools] Registered: ${governorRegistered ? "context governor (prediction loop handler)" : "tools provider"}.`);
 }

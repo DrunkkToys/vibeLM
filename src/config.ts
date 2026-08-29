@@ -1,5 +1,11 @@
 import { createConfigSchematics } from "@lmstudio/sdk";
 import { TOOL_TOGGLES } from "./toolSettings";
+import {
+  DEFAULT_COMPACTION_FLOOR,
+  DEFAULT_COMPACTION_THRESHOLD,
+  DEFAULT_RESERVED_OUTPUT_TOKENS,
+  DEFAULT_TOOL_SCHEMA_BUDGET,
+} from "./contextBudget";
 
 // Single source of truth for vibe_bridge defaults — read by toolsProvider.ts's fallback chain
 // instead of duplicating these values in a second place.
@@ -35,6 +41,58 @@ export const configSchematics = createConfigSchematics()
           slider: { min: 0, max: 262144, step: 1024 },
         },
         0,
+      )
+      .field(
+        "reservedOutputTokens",
+        "numeric",
+        {
+          displayName: "Reserved Output Tokens",
+          subtitle: "Tokens held back from the context budget for the model's own answer. The budget is window minus this, minus the tool definitions, minus a small safety margin — so raising it makes vibeLM compact earlier and leaves more room to reply.",
+          int: true,
+          min: 0,
+          max: 32768,
+          slider: { min: 0, max: 32768, step: 128 },
+        },
+        DEFAULT_RESERVED_OUTPUT_TOKENS,
+      )
+      .field(
+        "toolSchemaBudget",
+        "numeric",
+        {
+          displayName: "Tool Definition Budget (tokens)",
+          subtitle: "Cap on how many tokens the enabled tools' definitions may occupy in the prompt. Tool schemas are sent on every single turn and are usually the largest fixed cost in a small window. When the enabled set exceeds this, vibeLM withholds the least relevant tools for that turn (never one the model just used) and says so in the log. Set to 0 for no cap.",
+          int: true,
+          min: 0,
+          max: 32768,
+          slider: { min: 0, max: 32768, step: 256 },
+        },
+        DEFAULT_TOOL_SCHEMA_BUDGET,
+      )
+      .field(
+        "compactionThreshold",
+        "numeric",
+        {
+          displayName: "Compact At (% of budget)",
+          subtitle: "How full the usable prompt budget gets before the agent is told to compact. Lower compacts sooner and keeps more headroom; higher uses more of the window before acting.",
+          int: true,
+          min: 20,
+          max: 95,
+          slider: { min: 20, max: 95, step: 5 },
+        },
+        Math.round(DEFAULT_COMPACTION_THRESHOLD * 100),
+      )
+      .field(
+        "compactionFloor",
+        "numeric",
+        {
+          displayName: "Compact Down To (% of budget)",
+          subtitle: "The target compaction aims for, which is what stops it retriggering on the very next turn. Always kept at least 5 points below Compact At.",
+          int: true,
+          min: 10,
+          max: 90,
+          slider: { min: 10, max: 90, step: 5 },
+        },
+        Math.round(DEFAULT_COMPACTION_FLOOR * 100),
       )
       .field(
         "reasoningEffort",

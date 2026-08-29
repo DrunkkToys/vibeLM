@@ -18,23 +18,35 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
   writeFileSync(resolve(CONFIG_DIR, "config.json"), JSON.stringify(merged, null, 2));
 }
 
-function makeCtl(options: { maxOrchestratorTurns?: number; toolToggles?: Record<string, boolean> } = {}) {
+function makeCtl(options: { maxOrchestratorTurns?: number; contextLength?: number; toolToggles?: Record<string, boolean> } = {}) {
   const base = { getWorkingDirectory: () => TEST_DIR };
-  if (typeof options.maxOrchestratorTurns !== "number" && !options.toolToggles) {
+  if (typeof options.maxOrchestratorTurns !== "number" && typeof options.contextLength !== "number" && !options.toolToggles) {
     return base as any;
   }
   return {
     ...base,
-    getPluginConfig: () => ({
-      get: (key: string) => {
-        if (key === "tools.maxOrchestratorTurns" || key === "maxOrchestratorTurns") return options.maxOrchestratorTurns;
-        if (key.startsWith("tools.") || options.toolToggles) {
-          const toolKey = key.startsWith("tools.") ? key.slice("tools.".length) : key;
-          if (options.toolToggles && toolKey in options.toolToggles) return options.toolToggles[toolKey];
-        }
-        return undefined;
-      },
-    }),
+    // Faithful to the real SDK, which implements this as
+    // `getPluginConfig(configSchematics) { return configSchematics.parse(this.pluginConfig); }`
+    // with no default parameter — so a schematics-less call throws. The previous double here
+    // accepted `getPluginConfig()` with no argument, which is exactly how the tools.contextLength
+    // bug survived: production called it wrongly, the double tolerated it, and the setting was
+    // dead in every shipped build. Requiring the argument makes that failure mode a test failure.
+    getPluginConfig: (schematics?: unknown) => {
+      if (!schematics || typeof (schematics as { parse?: unknown }).parse !== "function") {
+        throw new TypeError("getPluginConfig requires the configSchematics argument");
+      }
+      return {
+        get: (key: string) => {
+          if (key === "tools.maxOrchestratorTurns" || key === "maxOrchestratorTurns") return options.maxOrchestratorTurns;
+          if (key === "tools.contextLength" || key === "contextLength") return options.contextLength;
+          if (key.startsWith("tools.") || options.toolToggles) {
+            const toolKey = key.startsWith("tools.") ? key.slice("tools.".length) : key;
+            if (options.toolToggles && toolKey in options.toolToggles) return options.toolToggles[toolKey];
+          }
+          return undefined;
+        },
+      };
+    },
   } as any;
 }
 
@@ -347,14 +359,22 @@ describe("vibeLM Cascade Integration", () => {
   });
 
   it("budget/compaction thresholds computed from the real loaded window fire before overflow", async () => {
-    const { parseLoadedModelInfo } = await import("../src/toolsProvider");
-    const window = parseLoadedModelInfo({ data: [{ state: "loaded", arch: "qwen3_5", loaded_context_length: 40640 }] } as any).loadedContextLength!;
-    // hardPromptBudgetLimit = window * 0.50; shouldAutoCompactSession trips at window * 0.50.
-    const budgetLimit = Math.floor(window * 0.5);
-    const autoCompactTrigger = Math.floor(window * 0.5);
-    assert.equal(budgetLimit, 20320, "budget warning should trip at ~20K (half the real 40K window)");
-    assert.ok(autoCompactTrigger < window, `auto-compaction (${autoCompactTrigger}) must trip below the real window (${window})`);
-    assert.equal(autoCompactTrigger, 20320, "auto-compaction trigger should be ~20K (half the real 40K window)");
+    // This test used to recompute `window * 0.5` locally and assert the result equalled itself,
+    // while production used a different ratio entirely — so it could not have caught a drift in the
+    // thing it claimed to guard. It now calls the production functions.
+    const { parseLoadedModelInfo, hardPromptBudgetLimit, compactionBand, usablePromptTokens } = await import("../src/toolsProvider") as any;
+    const window: number = parseLoadedModelInfo({ data: [{ state: "loaded", arch: "qwen3_5", loaded_context_length: 40640 }] } as any).loadedContextLength!;
+
+    const usable = usablePromptTokens(window);
+    const hardLimit = hardPromptBudgetLimit(window);
+    const { compactAtTokens, compactDownToTokens } = compactionBand(window);
+
+    // The whole point of the ladder: each rung is strictly inside the one above it, so every
+    // threshold is reachable while the model can still act.
+    assert.ok(usable < window, `usable budget (${usable}) must be below the raw window (${window}) — output room and tool definitions are spoken for`);
+    assert.ok(hardLimit <= usable, `hard limit (${hardLimit}) must not exceed the usable budget (${usable})`);
+    assert.ok(compactAtTokens < hardLimit, `compaction (${compactAtTokens}) must trip before the hard limit (${hardLimit})`);
+    assert.ok(compactDownToTokens < compactAtTokens, `the compaction floor (${compactDownToTokens}) must sit below its trigger (${compactAtTokens}), or compaction retriggers every turn`);
   });
 
   it("leaves an over-limit prompt to LM Studio's native rolling window", async () => {
@@ -1607,7 +1627,10 @@ describe("vibeLM Cascade Integration", () => {
 
   it("includes SDK tool-call requests and results in prompt-budget history", async () => {
     const { buildPromptBudgetReport, chatToText } = await import("../src/toolsProvider");
-    const largeToolResult = "x".repeat(70_000);
+    const { hardPromptBudgetLimit, estimateCharsFromTokens } = await import("../src/toolsProvider") as any;
+    // Sized from the production budget rather than a hardcoded number, so this keeps testing
+    // "past the budget overflows" rather than "70,000 chars overflows".
+    const largeToolResult = "x".repeat(estimateCharsFromTokens(hardPromptBudgetLimit(32_768)) + 20_000);
     const messages = [
       {
         role: "assistant",
@@ -1661,10 +1684,10 @@ describe("vibeLM Cascade Integration", () => {
     assert.equal(small.overflow, false);
 
     // Genuinely large history must still trip it, or the budget guard is useless.
-    const defaultTrigger = Math.floor(contextWindow * 0.50);
-    const huge = "x".repeat(estimateCharsFromTokens(defaultTrigger) + 5000);
+    const { compactionBand } = await import("../src/toolsProvider") as any;
+    const huge = "x".repeat(estimateCharsFromTokens(compactionBand(contextWindow).compactAtTokens) + 5000);
     const big = buildPromptBudgetReport(huge, "continue", contextWindow);
-    assert.equal(big.nearLimit, true, "history past the default 50% trigger must be flagged");
+    assert.equal(big.nearLimit, true, "history past the compaction trigger must be flagged");
   });
 
   it("never replaces an over-budget user turn with vibeLM's handoff, leaving native rollingWindow in control", async () => {
@@ -1702,38 +1725,49 @@ describe("vibeLM Cascade Integration", () => {
     assert.equal(small.nearLimit, false, "a short conversation must not be near limit on a 262K context window");
   });
 
-  it("auto-compaction and budget warning both trigger at 50% of the context window", async () => {
-    // shouldAutoCompactSession is internal, but its trigger is derived from contextWindow * 0.50 — the
-    // same ratio that buildPromptBudgetReport uses. Test the behavior through the exported budget API.
-    const { buildPromptBudgetReport, estimateCharsFromTokens } = await import("../src/toolsProvider") as any;
-    const contextWindow = 4096;
-    const trigger50 = Math.floor(contextWindow * 0.50); // 2048 tokens
+  it("the budget report's default near-limit line is the compaction trigger, which sits below overflow", async () => {
+    // Previously the default trigger was window × 0.50 while the hard limit was window × 0.30, so
+    // "near limit" was ABOVE "overflow" and could only be reached after the prompt had already
+    // blown the budget. As an early warning it was unreachable. Both now come off one ladder.
+    const { buildPromptBudgetReport, estimateCharsFromTokens, compactionBand } = await import("../src/toolsProvider") as any;
+    const contextWindow = 32_768;
+    const { compactAtTokens, hardLimitTokens } = compactionBand(contextWindow);
 
-    // Just under 50%: no near-limit flag.
-    const justUnder = "x".repeat(estimateCharsFromTokens(trigger50) - 200);
+    assert.ok(compactAtTokens < hardLimitTokens, "the warning must be reachable before the wall it warns about");
+
+    const justUnder = "x".repeat(estimateCharsFromTokens(compactAtTokens) - 2000);
     const under = buildPromptBudgetReport(justUnder, "continue", contextWindow);
-    assert.equal(under.nearLimit, false, "history just under 50% must not trigger near-limit");
+    assert.equal(under.nearLimit, false, "history just under the trigger must not be near-limit");
+    assert.equal(under.rollingWindowTriggerTokens, compactAtTokens, "the report's default trigger is the compaction trigger");
 
-    // Just over 50%: near-limit flag fires.
-    const justOver = "x".repeat(estimateCharsFromTokens(trigger50) + 200);
+    const justOver = "x".repeat(estimateCharsFromTokens(compactAtTokens) + 2000);
     const over = buildPromptBudgetReport(justOver, "continue", contextWindow);
-    assert.equal(over.nearLimit, true, "history at or above 50% must trigger near-limit");
+    assert.equal(over.nearLimit, true, "history at or above the trigger must be near-limit");
+    assert.equal(over.overflow, false, "and it must still be short of overflow, or there was no warning window at all");
+
+    const past = "x".repeat(estimateCharsFromTokens(hardLimitTokens) + 4000);
+    assert.equal(buildPromptBudgetReport(past, "continue", contextWindow).overflow, true, "history past the hard limit must overflow");
   });
 
-  it("buildPromptBudgetReport uses 0.50 of context window as default trigger", async () => {
-    const { buildPromptBudgetReport } = await import("../src/toolsProvider");
-    const contextWindow = 4096;
-    const defaultTrigger = Math.floor(contextWindow * 0.50); // 2048
+  it("the budget deducts output room, tool definitions and the safety margin from the window", async () => {
+    // The safety margin was reported by get_config for the entire life of the plugin without ever
+    // being subtracted from anything, and tool definitions — the largest fixed cost in a small
+    // window — were counted by nothing at all.
+    const { usablePromptTokens, hardPromptBudgetLimit } = await import("../src/toolsProvider") as any;
+    const contextWindow = 32_768;
 
-    // Just under the default trigger: nearLimit should be false.
-    const justUnder = "x".repeat(defaultTrigger * 4 - 100); // chars, ~tokens - 25
-    const under = buildPromptBudgetReport(justUnder, "continue", contextWindow);
-    assert.equal(under.nearLimit, false, "history just under 50% of context window must not be near limit");
+    const bare = usablePromptTokens(contextWindow, { reservedOutputTokens: 0, toolSchemaTokens: 0, safetyMargin: 0 });
+    assert.equal(bare, contextWindow, "with nothing deducted the usable budget is the whole window");
 
-    // At the default trigger: nearLimit should be true.
-    const atTrigger = "x".repeat(defaultTrigger * 4 + 100); // chars, ~tokens + 25
-    const over = buildPromptBudgetReport(atTrigger, "continue", contextWindow);
-    assert.equal(over.nearLimit, true, "history at or above 50% of context window must be near limit");
+    assert.equal(
+      usablePromptTokens(contextWindow, { reservedOutputTokens: 2048, toolSchemaTokens: 3000, safetyMargin: 256 }),
+      contextWindow - 2048 - 3000 - 256,
+      "every deduction must come off the usable budget",
+    );
+
+    const withTools = hardPromptBudgetLimit(contextWindow, { toolSchemaTokens: 4000 });
+    const withoutTools = hardPromptBudgetLimit(contextWindow, { toolSchemaTokens: 0 });
+    assert.ok(withTools < withoutTools, "tool definitions must shrink the room left for history");
   });
 
   it("write_file still rejects a ~-prefixed path that resolves outside the workspace", async () => {
@@ -2208,4 +2242,544 @@ describe("stale plan carry-forward", () => {
     assert.equal(looksLikeDifferentConversation(10000, 100, "[vibeLM:managed-context] rolled", false), false);
   });
 
+
+  // ---------------------------------------------------------------------------------------------
+  // Context governance — Stage 1: making the accounting true.
+
+  it("the tools.contextLength setting actually clamps the effective window", async () => {
+    // This is the confirmed shipped bug the audit found: contextLength was the one setting read via
+    // a resolver that called ctl.getPluginConfig() with NO argument. The SDK's implementation is
+    // `getPluginConfig(configSchematics) { return configSchematics.parse(this.pluginConfig); }` —
+    // no default parameter, no guard — so it threw, the bare catch swallowed it, and the resolver
+    // returned null every single time. The user-facing "Context Length (tokens)" slider had never
+    // taken effect in any shipped build.
+    const { getEffectiveContextWindowForTest, setLoadedModelInfoOverride } = await import("../src/toolsProvider") as any;
+    setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: 32768 });
+    try {
+      assert.equal(await getEffectiveContextWindowForTest(makeCtl({ contextLength: 8192 })), 8192, "a configured window below the model's must be honored");
+      assert.equal(await getEffectiveContextWindowForTest(makeCtl({ contextLength: 0 })), 32768, "0 means 'use the model's own context length'");
+      assert.equal(
+        await getEffectiveContextWindowForTest(makeCtl({ contextLength: 262144 })),
+        32768,
+        "a setting above the model's real window is clamped — believing it would defer every action until after the hard limit was already breached",
+      );
+    } finally {
+      setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: null });
+    }
+  });
+
+  it("the plugin-config double refuses a schematics-less call, and no resolver makes one", async () => {
+    // The bug above survived because makeCtl accepted `getPluginConfig()` with no argument — a
+    // double strictly more permissive than the real SDK. It now throws exactly where the SDK throws,
+    // which turns that whole class of bug into a test failure instead of a silent shipped no-op.
+    const ctl = makeCtl({ maxOrchestratorTurns: 7, contextLength: 4096 });
+    assert.throws(() => ctl.getPluginConfig(), TypeError, "the double must reject the call shape that broke contextLength");
+
+    // And every resolver that reads plugin config must pass it, i.e. still read real values back.
+    const { getEffectiveContextWindowForTest, toolsProvider, resolveSessionStateFromHistory, setLoadedModelInfoOverride } = await import("../src/toolsProvider") as any;
+    setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: 32768 });
+    try {
+      assert.equal(await getEffectiveContextWindowForTest(ctl), 4096);
+      await resolveSessionStateFromHistory(ctl, true);
+      const tools = await toolsProvider(ctl);
+      assert.ok(tools.length > 0, "the tool assembly must survive a strict getPluginConfig double");
+    } finally {
+      setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: null });
+    }
+  });
+
+  it("counts prompt tokens through the model's own tokenizer, and falls back cleanly without one", async () => {
+    const { countPromptTokens, estimateTokens, __resetTokenSourceCapabilityCacheForTests } = await import("../src/toolsProvider") as any;
+    __resetTokenSourceCapabilityCacheForTests();
+
+    // An LLM exposes applyPromptTemplate + countTokens, so the count includes template scaffolding.
+    const templated = "<|im_start|>user\nhello<|im_end|>";
+    const llm: any = {
+      identifier: "stub-llm",
+      applyPromptTemplate: async () => templated,
+      countTokens: async (text: string) => text.split(/\s+/).filter(Boolean).length,
+    };
+    const chatLike = { toString: () => "user: hello" };
+    const exact = await countPromptTokens({ tokenSource: async () => llm }, chatLike);
+    assert.equal(exact.exact, true, "a real tokenizer must be used when one is reachable");
+    assert.equal(exact.templated, true, "and the templated prompt is what gets counted");
+    assert.equal(exact.tokens, await llm.countTokens(templated));
+
+    // An LLMGeneratorHandle has neither method. Falling back is correct; pretending is not.
+    __resetTokenSourceCapabilityCacheForTests();
+    const generator: any = { identifier: "stub-generator" };
+    const text = "user: hello there, this is a plain string prompt";
+    const fallback = await countPromptTokens({ tokenSource: async () => generator }, text);
+    assert.equal(fallback.exact, false, "a generator handle has no tokenizer — the estimate must be flagged as an estimate");
+    assert.equal(fallback.tokens, estimateTokens(text));
+
+    // No token source at all (the preprocessor may run before one exists) must not throw.
+    __resetTokenSourceCapabilityCacheForTests();
+    const none = await countPromptTokens({}, text);
+    assert.equal(none.exact, false);
+    assert.equal(none.tokens, estimateTokens(text));
+  });
+
+  it("counts the tool definitions, which are re-sent in full on every single turn", async () => {
+    const { measureToolSchemaTokens, serializeToolSchemas, __resetToolSchemaTokenCacheForTests } = await import("../src/toolsProvider") as any;
+    const { z } = await import("zod");
+    __resetToolSchemaTokenCacheForTests();
+
+    const one = [{ type: "function", name: "read_file", description: "Reads a file from the workspace.", parametersSchema: z.object({ filePath: z.string() }) }];
+    const two = [...one, { type: "function", name: "write_file", description: "Writes a file into the workspace, creating parent directories.", parametersSchema: z.object({ filePath: z.string(), content: z.string() }) }];
+
+    assert.equal(measureToolSchemaTokens([]), 0, "no tools cost no tokens");
+    const oneCost = measureToolSchemaTokens(one);
+    const twoCost = measureToolSchemaTokens(two);
+    assert.ok(oneCost > 0, "a tool definition is not free");
+    assert.ok(twoCost > oneCost, "adding a tool must raise the measured cost — this is the number the budget deducts");
+
+    // The serialization must carry the parameter schema, not just the name: the parameters are most
+    // of the payload, and a measurement that ignored them would understate the largest consumer.
+    assert.match(serializeToolSchemas(two), /filePath/, "parameter schemas are part of what LM Studio receives");
+  });
+
+  it("prunes tool definitions to their budget without ever withholding a core or in-use tool", async () => {
+    const { pruneToolsToSchemaBudget, measureToolSchemaTokens, __resetToolSchemaTokenCacheForTests } = await import("../src/toolsProvider") as any;
+    const { z } = await import("zod");
+    __resetToolSchemaTokenCacheForTests();
+
+    const make = (name: string, padding: number) => ({
+      type: "function",
+      name,
+      description: "d".repeat(padding),
+      parametersSchema: z.object({ value: z.string() }),
+    });
+    // compact_context and read_file are always-on; ssh_exec is protected as recently used.
+    const tools = [
+      make("compact_context", 400),
+      make("read_file", 400),
+      make("ssh_exec", 4000),
+      make("debug_capture_state", 4000),
+      make("generate_password", 4000),
+    ];
+
+    const unlimited = pruneToolsToSchemaBudget(tools, 0, new Set<string>());
+    assert.equal(unlimited.withheld.length, 0, "a budget of 0 means no cap and no pruning");
+    assert.equal(unlimited.tools.length, tools.length);
+
+    const budget = Math.floor(measureToolSchemaTokens(tools) / 2);
+    const pruned = pruneToolsToSchemaBudget(tools, budget, new Set(["ssh_exec"]));
+    assert.ok(pruned.withheld.length > 0, "a budget below the total cost must actually withhold something");
+    assert.ok(pruned.toolSchemaTokens <= budget, `pruning must reach the budget (${pruned.toolSchemaTokens} > ${budget})`);
+    for (const protectedName of ["compact_context", "read_file", "ssh_exec"]) {
+      assert.ok(
+        pruned.tools.some((t: any) => t.name === protectedName),
+        `${protectedName} must survive pruning — dropping compact_context because context is tight, or a tool the model just used, is the failure this exists to prevent`,
+      );
+    }
+    assert.ok(pruned.withheld.every((name: string) => !["compact_context", "read_file", "ssh_exec"].includes(name)));
+  });
+
+  it("learns the template overhead its own estimate cannot see, and survives a session-state write", async () => {
+    const { calibrateAgainstMeasuredPrompt, calibrationRatioFor, __resetCalibrationCacheForTests } = await import("../src/toolsProvider") as any;
+    const rsPath = resolve(CONFIG_DIR, "runtime-state.json");
+    if (existsSync(rsPath)) rmSync(rsPath);
+    __resetCalibrationCacheForTests();
+
+    const key = `cascade-calibration-${Date.now()}`;
+    assert.equal(calibrationRatioFor(key), 1, "an unknown model is uncorrected, not guessed at");
+
+    // The engine reports 20% more prompt tokens than vibeLM predicted: that difference is the chat
+    // template plus whatever else sits downstream of anything a plugin can observe.
+    const entry = calibrateAgainstMeasuredPrompt(key, 10_000, 12_000);
+    assert.ok(entry, "a plausible observation must be recorded");
+    assert.ok(entry.ratio > 1, `the learned ratio must move toward the measurement (got ${entry?.ratio})`);
+    assert.ok(calibrationRatioFor(key) > 1, "and be applied to later estimates");
+
+    // Implausible observations are rejected rather than allowed to poison the budget.
+    const before = calibrationRatioFor(key);
+    assert.equal(calibrateAgainstMeasuredPrompt(key, 10, 5000), null, "a predicted count too small to be meaningful is ignored");
+    assert.equal(calibrateAgainstMeasuredPrompt(key, 10_000, 500_000), null, "an absurd ratio is a measurement artifact, not a template overhead");
+    assert.equal(calibrationRatioFor(key), before, "and neither may move the learned ratio");
+
+    // The calibration shares runtime-state.json with the session state, which is rewritten
+    // wholesale on every turn. Without an explicit carry-over that write erases everything learned.
+    const { resolveSessionStateFromHistory } = await import("../src/toolsProvider");
+    await resolveSessionStateFromHistory(makeCtl(), true);
+    __resetCalibrationCacheForTests();
+    assert.ok(
+      calibrationRatioFor(key) > 1,
+      "a session-state write must not wipe the calibration table that lives in the same file",
+    );
+  });
+
+});
+
+// -------------------------------------------------------------------------------------------
+// Stage 2 — the context governor.
+//
+// This is the hook that broke v0.2.9–0.2.11, so the tests here are weighted toward the two things
+// that actually went wrong then: what reaches the visible chat bubble, and what happens when the
+// handler fails. Everything else about the governor is a budgeting question Stage 1 already covers.
+describe("context governor", () => {
+  function makeGovernorCtl(options: {
+    history: Array<{ role: string; content: string }>;
+    act: (chat: any, tools: any[], opts: any) => Promise<any>;
+  }) {
+    const visible: string[] = [];
+    const statusText: string[] = [];
+    let actCalls = 0;
+    const ctl: any = {
+      ...makeCtl(),
+      pullHistory: async () => {
+        const { Chat } = await import("@lmstudio/sdk");
+        return Chat.from(options.history as any);
+      },
+      guardAbort: () => {},
+      createStatus: () => ({
+        setText: (text: string) => statusText.push(text),
+        setState: (state: any) => statusText.push(state?.text ?? ""),
+      }),
+      createContentBlock: () => ({
+        appendText: (text: string) => visible.push(text),
+      }),
+      tokenSource: async () => ({
+        identifier: "governor-stub",
+        act: async (chat: any, tools: any[], opts: any) => {
+          actCalls++;
+          return options.act(chat, tools, opts);
+        },
+      }),
+    };
+    return { ctl, visible, statusText, actCalls: () => actCalls };
+  }
+
+  // The exact shape that defeats buffered-text cleanup: the opening tag, the reasoning prose and
+  // the closing tag arrive as three separate fragments, so no regex over any single fragment (and
+  // stripModelArtifacts' THINK_BLOCK needs both tags in one string) can ever remove them.
+  const THINKING_STREAM = [
+    { content: "<think>", tokensCount: 1, reasoningType: "reasoningStartTag" },
+    { content: "The user wants a greeting. ", tokensCount: 6, reasoningType: "reasoning" },
+    { content: "I should be brief.", tokensCount: 5, reasoningType: "reasoning" },
+    { content: "</think>", tokensCount: 1, reasoningType: "reasoningEndTag" },
+    { content: "Hello.", tokensCount: 2, reasoningType: "none" },
+  ];
+
+  it("routes fragments by reasoningType, never by regex", async () => {
+    const { fragmentChannel } = await import("../src/contextGovernor");
+    assert.equal(fragmentChannel({ reasoningType: "none" }), "visible");
+    for (const type of ["reasoning", "reasoningStartTag", "reasoningEndTag"]) {
+      assert.equal(fragmentChannel({ reasoningType: type }), "reasoning", `${type} must never be rendered as assistant text`);
+    }
+    // A fragment type this build has not heard of is likelier to be a new non-answer channel than a
+    // new kind of answer, and hiding text beats leaking scaffolding into the user's chat.
+    assert.equal(fragmentChannel({ reasoningType: "somethingNew" }), "reasoning");
+    assert.equal(fragmentChannel(undefined), "reasoning");
+  });
+
+  it("keeps <think> out of the chat bubble when the tags stream as separate fragments", async () => {
+    const { runContextGovernor } = await import("../src/contextGovernor");
+    const { setLoadedModelInfoOverride } = await import("../src/toolsProvider") as any;
+    setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: 32768 });
+    try {
+      const harness = makeGovernorCtl({
+        history: [{ role: "user", content: "say hi" }],
+        act: async (_chat, _tools, opts) => {
+          for (const fragment of THINKING_STREAM) opts.onPredictionFragment?.(fragment);
+          opts.onRoundEnd?.(0);
+          opts.onPredictionCompleted?.({ stats: { promptTokensCount: 120 } });
+        },
+      });
+      await runContextGovernor(harness.ctl, null);
+      const rendered = harness.visible.join("");
+      assert.equal(rendered, "Hello.", `only the answer may reach the chat bubble, got ${JSON.stringify(rendered)}`);
+      assert.ok(!rendered.includes("<think>") && !rendered.includes("</think>"), "raw reasoning tags must never be rendered");
+    } finally {
+      setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: null });
+    }
+  });
+
+  it("gives the model tools and never asks .act for a single round, which would strip them", async () => {
+    const { runContextGovernor } = await import("../src/contextGovernor");
+    const { setLoadedModelInfoOverride } = await import("../src/toolsProvider") as any;
+    setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: 32768 });
+    let seenTools: any[] = [];
+    let seenOpts: any = null;
+    try {
+      const harness = makeGovernorCtl({
+        history: [{ role: "user", content: "read a file" }],
+        act: async (_chat, tools, opts) => {
+          seenTools = tools;
+          seenOpts = opts;
+          opts.onPredictionFragment?.({ content: "ok", tokensCount: 1, reasoningType: "none" });
+        },
+      });
+      await runContextGovernor(harness.ctl, null);
+      assert.ok(seenTools.length > 0, "owning the loop means passing vibeLM's own tools to .act");
+      // `.act` forbids tool use in the LAST round, so maxPredictionRounds: 1 silently removes every
+      // tool from the model — the reason rounds are re-governed between .act calls, not inside one.
+      assert.ok(seenOpts.maxPredictionRounds >= 2, `a one-round act would disable tools (got ${seenOpts?.maxPredictionRounds})`);
+      assert.equal(seenOpts.contextOverflowPolicy, "truncateMiddle", "the pinned head is what a rolling window would drop first");
+    } finally {
+      setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: null });
+    }
+  });
+
+  it("fails open: a throw inside the governed loop still answers the user", async () => {
+    // Registration is one-shot, so a mid-turn failure cannot hand the turn back to LM Studio's own
+    // loop. Falling back means doing what that loop does: untouched history, same tools, same
+    // fragment routing — anything else leaves the user staring at an empty bubble.
+    const { runContextGovernor } = await import("../src/contextGovernor");
+    const { setLoadedModelInfoOverride } = await import("../src/toolsProvider") as any;
+    setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: 32768 });
+    try {
+      let attempt = 0;
+      const harness = makeGovernorCtl({
+        history: [{ role: "user", content: "say hi" }],
+        act: async (_chat, _tools, opts) => {
+          attempt++;
+          if (attempt === 1) throw new Error("governed act exploded");
+          for (const fragment of THINKING_STREAM) opts.onPredictionFragment?.(fragment);
+        },
+      });
+      await runContextGovernor(harness.ctl, null);
+      assert.equal(harness.actCalls(), 2, "the failure must be retried on the ungoverned path");
+      assert.equal(harness.visible.join(""), "Hello.", "and the fallback must route fragments exactly as carefully");
+    } finally {
+      setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: null });
+    }
+  });
+
+  it("plans a view that keeps the newest turn, condenses the middle and never orphans a tool result", async () => {
+    const { planGovernedView, CHUNK_MESSAGES } = await import("../src/contextGovernor");
+    const messages: Array<{ role: string; text: string; toolNames?: string[] }> = [];
+    for (let i = 0; i < 40; i++) {
+      messages.push({ role: "user", text: `question ${i} ${"x".repeat(400)}` });
+      messages.push({ role: "assistant", text: `calling a tool for ${i}`, toolNames: ["read_file"] });
+      messages.push({ role: "tool", text: `result ${i} ${"y".repeat(400)}` });
+    }
+    const plan = planGovernedView(messages, { fixedTokens: 100, targetTokens: 2000 });
+
+    assert.ok(plan.tailStart > 0, "an over-budget conversation must actually be condensed");
+    assert.ok(plan.tailStart < messages.length, "the newest turn always survives, whatever it costs");
+    assert.notEqual(messages[plan.tailStart].role, "tool", "a tail opening on a tool result has no matching request and most chat templates reject it");
+    assert.ok(plan.summaryBlock && plan.summaryBlock.includes("read_file"), "condensed tool exchanges must still say which tool ran");
+    assert.ok(plan.estimatedTokens <= 2000, `the plan must fit the floor it was given (got ${plan.estimatedTokens})`);
+
+    // Sizing runs against the compaction floor, not the trigger, so the very next turn does not
+    // immediately re-trigger compaction. That hysteresis is the whole point of the two-line band.
+    const chunks = Math.ceil(plan.tailStart / CHUNK_MESSAGES);
+    assert.ok(plan.droppedChunks < chunks, "dropping every chunk would mean the summary budget is unusable");
+
+    // A short conversation is passed through untouched: the governed view is a lossy transform and
+    // there is no reason to pay for it while the window has room.
+    const short = planGovernedView(messages.slice(0, 2), { fixedTokens: 10, targetTokens: 100_000 });
+    assert.equal(short.tailStart, 0, "nothing may be condensed when everything fits");
+    assert.equal(short.summaryBlock, null);
+  });
+
+  it("bounds a single message that is larger than the whole budget", async () => {
+    // The bug this pins: "the newest message always survives, whatever it costs" made every other
+    // bound in the planner defeasible by one oversized tool result. web_fetch caps itself at 4096
+    // tokens; read_file, bash_terminal and search_files do not. Measured before the fix — a 40k-token
+    // result planned to 45,014 tokens against an 8192-token window, and the run breached live at
+    // 9,223 tokens fetching one ordinary web page.
+    const { planGovernedView } = await import("../src/contextGovernor");
+    const count = (text: string) => Math.ceil(text.length / 4);
+    const target = 1355;   // the governor's own floor on an 8192 window, from the live logs
+    const fixed = 200;
+
+    for (const size of [4_096, 40_000]) {
+      const plan = planGovernedView(
+        [
+          { role: "user", text: "Read the big log and summarise it." },
+          { role: "assistant", text: "read_file(app.log)", toolNames: ["read_file"] },
+          { role: "tool", text: "X".repeat(size * 4) },
+        ] as any,
+        { fixedTokens: fixed, targetTokens: target, countTokens: count },
+      );
+      assert.ok(
+        plan.estimatedTokens <= target,
+        `a ${size}-token message must not escape the ${target}-token floor (got ${plan.estimatedTokens})`,
+      );
+      const bounded = plan.boundedText.get(2);
+      assert.ok(bounded, "the oversized message must be bounded, not dropped and not passed through");
+      assert.ok(bounded!.length < size * 4, "the bound must actually shrink it");
+      assert.match(bounded!, /elided by the context governor/, "an elision must be visible to the model");
+    }
+  });
+
+  it("never truncates a tool-call request, which would misstate what was called", async () => {
+    const { planGovernedView } = await import("../src/contextGovernor");
+    const count = (text: string) => Math.ceil(text.length / 4);
+    const plan = planGovernedView(
+      [
+        { role: "user", text: "go" },
+        { role: "assistant", text: "X".repeat(40_000), toolNames: ["bash_terminal"] },
+      ] as any,
+      { fixedTokens: 100, targetTokens: 1355, countTokens: count },
+    );
+    assert.equal(plan.boundedText.get(1), undefined, "a tool-call request must be left intact");
+  });
+
+  it("condenses inside the current turn when one request overruns the whole budget", async () => {
+    const { planGovernedView } = await import("../src/contextGovernor");
+    // One user request, then a long agentic grind. None of that tool work can be condensed as
+    // "earlier history" — it belongs to the message being answered — so without in-turn condensation
+    // the tail grows with the turn. Live, an 8192-token budget measured a 9981-token history and
+    // still sent 8899 tokens.
+    const messages: Array<{ role: string; text: string; toolNames?: string[] }> = [
+      { role: "user", text: "build the whole app and keep going until it is solid" },
+    ];
+    for (let i = 0; i < 40; i++) {
+      messages.push({ role: "assistant", text: `step ${i} ${"a".repeat(400)}`, toolNames: ["bash_terminal"] });
+      messages.push({ role: "tool", text: `output ${i} ${"o".repeat(400)}` });
+    }
+
+    const target = 900;
+    const plan = planGovernedView(messages, { fixedTokens: 100, targetTokens: target });
+
+    assert.equal(messages[plan.tailStart].role, "user", "the request itself is never condensed away");
+    assert.ok(plan.tailResumeAt > plan.tailStart + 1, "the middle of an oversized turn must be condensed too");
+    assert.notEqual(messages[plan.tailResumeAt].role, "tool", "the tail must not resume on a tool result whose request was just condensed");
+    assert.ok(plan.summaryBlock?.includes("Work already done on the request below"), "and what was condensed has to be stated, not silently dropped");
+    assert.ok(plan.estimatedTokens <= target, `the plan must fit the floor it was given (got ${plan.estimatedTokens})`);
+
+    // A turn that fits is left completely alone — no gap, no in-turn block.
+    const small = planGovernedView(messages.slice(0, 3), { fixedTokens: 10, targetTokens: 100_000 });
+    assert.equal(small.tailResumeAt, small.tailStart + 1, "nothing may be condensed inside a turn that already fits");
+  });
+
+  it("sizes the pinned head against the compaction floor, not the whole window", async () => {
+    const { governorHeadBudgetChars } = await import("../src/contextGovernor");
+    const { headBudgetChars, estimateTokens, compactionBand } = await import("../src/contextBudget");
+    const window = 8192;
+    const band = compactionBand(window, { reservedOutputTokens: 1024, toolSchemaTokens: 4340, safetyMargin: 256 }, 0.75, 0.55);
+
+    // The window-sized budget is what the preprocessor's spine uses, and inside a rebuilt view it is
+    // larger than the entire floor — so the head alone would spend the budget the tail needs.
+    assert.ok(estimateTokens("x".repeat(headBudgetChars(window))) > band.compactDownToTokens,
+      "this test is pointless unless the window-sized head really does overrun the floor");
+    assert.ok(estimateTokens("x".repeat(governorHeadBudgetChars(band.compactDownToTokens))) < band.compactDownToTokens / 2,
+      "the head must leave most of the floor for the summary and the verbatim tail");
+  });
+
+  it("keeps a user turn in the view even when the tail is all tool work", async () => {
+    const { planGovernedView } = await import("../src/contextGovernor");
+    // The shape a long agentic turn actually produces: one question, then the model grinding through
+    // tool calls. A tail sized to the floor lands entirely inside the tool work, and every other
+    // piece of the view — head, digest, condensed middle — is a system message. Send that and the
+    // chat template refuses it outright: "No user query found in messages.".
+    const messages: Array<{ role: string; text: string; toolNames?: string[] }> = [
+      { role: "user", text: `build the thing ${"q".repeat(400)}` },
+    ];
+    for (let i = 0; i < 30; i++) {
+      messages.push({ role: "assistant", text: `step ${i} ${"a".repeat(400)}`, toolNames: ["bash_terminal"] });
+      messages.push({ role: "tool", text: `output ${i} ${"o".repeat(400)}` });
+    }
+    const plan = planGovernedView(messages, { fixedTokens: 100, targetTokens: 800 });
+    const view = messages.slice(plan.tailStart);
+    assert.ok(view.some((m) => m.role === "user"), "the rebuilt view must carry the request it is answering");
+    assert.equal(messages[plan.tailStart].role, "user", "and the tail should open on it, not mid-exchange");
+
+    // Verified against qwen3.5 through `.act`: [assistant, user] raises "No user query found in
+    // messages." even though a user turn is present, so "contains a user message" is not enough —
+    // the first non-system message the template sees has to be the user's.
+    const midExchange: Array<{ role: string; text: string }> = [
+      { role: "user", text: "the original request" },
+      { role: "assistant", text: `thinking out loud ${"t".repeat(2000)}` },
+      { role: "user", text: "and the follow-up" },
+    ];
+    const tight = planGovernedView(midExchange, { fixedTokens: 0, targetTokens: 120 });
+    assert.equal(midExchange[tight.tailStart].role, "user", "a budget that lands mid-exchange must still open the tail on a user turn");
+  });
+
+  it("caches chunk summaries by content hash and always derives them from the originals", async () => {
+    const { summarizeChunk, __resetChunkSummaryCacheForTests } = await import("../src/contextGovernor");
+    __resetChunkSummaryCacheForTests();
+    const chunk = [
+      { role: "user", text: "find the config loader" },
+      { role: "assistant", text: "looking", toolNames: ["search_files"] },
+    ];
+    const first = summarizeChunk(chunk);
+    const second = summarizeChunk(chunk.map((m) => ({ ...m })));
+    assert.equal(first, second, "identical content must hit the cache rather than being re-derived");
+    assert.ok(first.includes("search_files"));
+
+    const changed = summarizeChunk([{ ...chunk[0], text: "find the config writer" }, chunk[1]]);
+    assert.notEqual(changed, first, "a content change must produce a new summary, not a stale cached one");
+
+    // Summarizing a summary is how re-compaction degrades a conversation into noise: each pass
+    // loses more, and nothing can be recovered. Re-deriving from the original always costs the same.
+    const resummarized = summarizeChunk([{ role: "system", text: first }]);
+    assert.notEqual(resummarized, first, "a summary of a summary must be a distinct (and unused) artifact");
+    assert.equal(summarizeChunk(chunk), first, "the original chunk still maps to its own summary");
+  });
+
+  it("rebuilds an over-budget history as head + digest + condensed middle + verbatim tail", async () => {
+    const { buildGovernedView } = await import("../src/contextGovernor");
+    const { setLoadedModelInfoOverride } = await import("../src/toolsProvider") as any;
+    const { Chat } = await import("@lmstudio/sdk");
+    setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: 4096 });
+    try {
+      const messages: Array<{ role: string; content: string }> = [{ role: "system", content: "You are a helpful assistant." }];
+      for (let i = 0; i < 30; i++) {
+        messages.push({ role: "user", content: `question ${i} ${"x".repeat(300)}` });
+        messages.push({ role: "assistant", content: `answer ${i} ${"y".repeat(300)}` });
+      }
+      const newest = "the very last thing the user said";
+      messages.push({ role: "user", content: newest });
+      const history = Chat.from(messages as any);
+
+      // A real tokenizer is reachable here, so the decision is made on a measured count.
+      const ctl: any = {
+        ...makeCtl(),
+        pullHistory: async () => history,
+        tokenSource: async () => ({ identifier: "governed-view-stub", countTokens: async (t: string) => Math.ceil(t.length / 4) }),
+      };
+      const settings = {
+        contextLength: null,
+        reservedOutputTokens: 1024,
+        toolSchemaBudget: 0,
+        compactionThreshold: 0.75,
+        compactionFloor: 0.55,
+      };
+
+      const view = await buildGovernedView(ctl, history, [], settings as any);
+      assert.equal(view.exact, true, "the view must be decided on a measured count when a tokenizer is reachable");
+      assert.equal(view.governed, true, `a ${view.promptTokens}-token history must be condensed against a ${view.compactAtTokens} trigger`);
+      assert.ok(view.compactDownToTokens < view.compactAtTokens, "compaction must aim below its own trigger, or it re-fires next turn");
+      assert.ok(view.viewTokens <= view.compactDownToTokens, `the rebuilt view must reach the floor (${view.viewTokens} > ${view.compactDownToTokens})`);
+
+      const rebuilt = view.chat.getMessagesArray();
+      assert.ok(rebuilt.length < history.getMessagesArray().length, "the whole point is that fewer tokens are sent");
+      assert.equal(rebuilt[0].getRole(), "system", "the original system prompt stays at the head");
+      assert.equal(
+        rebuilt[rebuilt.length - 1].getText(),
+        newest,
+        "the newest turn is never condensed — a view without the user's current message is worse than an over-budget one",
+      );
+
+      // Under the trigger the history is passed through untouched: the governed view is lossy and
+      // there is no reason to pay for it while the window has room.
+      const short = Chat.from([{ role: "user", content: "hi" }] as any);
+      const passthrough = await buildGovernedView(ctl, short, [], settings as any);
+      assert.equal(passthrough.governed, false);
+      assert.equal(passthrough.chat, short, "an under-budget history must be handed on byte-for-byte");
+    } finally {
+      setLoadedModelInfoOverride({ arch: "qwen3_5", loadedContextLength: null });
+    }
+  });
+
+  it("stays off unless config.json explicitly asks for it", async () => {
+    const { isContextGovernorEnabled } = await import("../src/contextGovernor");
+    try {
+      makeConfig();
+      assert.equal(isContextGovernorEnabled(), false, "the default must be the tools provider, which cannot break rendering");
+      makeConfig({ contextGovernor: false });
+      assert.equal(isContextGovernorEnabled(), false);
+      makeConfig({ contextGovernor: "yes" as any });
+      assert.equal(isContextGovernorEnabled(), false, "only a real boolean true counts — a truthy string is a typo, not consent");
+      makeConfig({ contextGovernor: true });
+      assert.equal(isContextGovernorEnabled(), true);
+    } finally {
+      makeConfig();
+    }
+  });
 });
